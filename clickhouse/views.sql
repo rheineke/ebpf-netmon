@@ -18,12 +18,13 @@ SELECT * FROM netmon_lake.`netmon.traffic`;
 -- Rows still only in raw files: the current hour and any the converter has
 -- not loaded yet. Raw files RAW/[HOST/]DAY/HH.jsonl, named as the converter
 -- needs, are read for the last two UTC days only: the path names those two
--- days' folders, so ClickHouse lists only them, however long the history.
--- It skips files by path without opening them, so a file is skipped when
--- Iceberg already has its host folder's hour, or with no host folder, any
--- host's. Folders starting with . # @ (Synology's #recycle, @eaDir) are
--- skipped, and DISTINCT counts rows in two copies of a file (say a pi.bak
--- folder) once.
+-- days, so ClickHouse lists RAW and looks for their folders in it and in
+-- each folder in it, however long the history. It must be able to enter
+-- each of those folders (install_clickhouse.sh checks). It skips files by
+-- path without opening them, so a file is skipped when Iceberg already has
+-- its host folder's hour, or with no host folder, any host's. Folders
+-- starting with . # @ (Synology's #recycle, @eaDir) are skipped, and
+-- DISTINCT counts rows in two copies of a file (say a pi.bak folder) once.
 CREATE OR REPLACE VIEW netmon.traffic_raw
 DEFINER = netmon_views SQL SECURITY DEFINER AS
 WITH
@@ -42,6 +43,8 @@ SELECT DISTINCT toDateTime64(ts, 6, 'UTC') AS ts, host, interval_s, pid, uid,
     nfs_sent
 FROM file(
     -- Both layouts, RAW/HOST/DAY and RAW/DAY, of yesterday and today (UTC).
+    -- ClickHouse takes the slash in {*/,} only before literal names, such
+    -- as these days: {*/,}*/ would match nothing.
     concat('@RAW@/{*/,}{', toString(toDate(now('UTC')) - 1), ',',
         toString(toDate(now('UTC'))), '}/*.jsonl'),
     JSONEachRow,

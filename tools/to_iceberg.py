@@ -640,8 +640,10 @@ def maintain(
     table = open_table(warehouse, catalog_uri, kind)
     check_clock(table)
     add_columns(table, kind, on_commit)  # compact() writes the new schema
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    days = compact(table, today, on_commit, kind)
+    # Expire before compacting, so the snapshot current at the start stays
+    # until the next run: a query that began on it can still read its files
+    # after the compaction, even when it is older than keep_days (nothing
+    # committed for days).
     snapshots = len(table.snapshots())
     table.maintenance.expire_snapshots().older_than(
         now - dt.timedelta(days=keep_days)
@@ -650,6 +652,9 @@ def maintain(
     if on_commit:
         on_commit(table)
     expired = snapshots - len(table.snapshots())
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    days = compact(table, today, on_commit, kind)
+    table = open_table(warehouse, catalog_uri, kind)
     deleted = delete_unreferenced(table, now - dt.timedelta(days=1))
     return {
         "days compacted": days,

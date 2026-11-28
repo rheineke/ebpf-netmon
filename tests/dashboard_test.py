@@ -13,9 +13,9 @@ converts the first three into DIR/warehouse. It adds pi-a's first hour
 again, ten days earlier, in Iceberg only, and then spoils one of the
 converted raw files, as a host's and in RAW/DAY, and the unconverted
 fourth hour a folder deeper than RAW/HOST/DAY, which the live views must
-not open. Last, it
-adds an hour of yesterday's, out of the dashboard's range, in RAW/DAY with
-no host folder. The converter's own next run would load it and the fourth.
+not open. Last, it adds an hour of yesterday's, out of the dashboard's
+range, in RAW/DAY with no host folder. The converter's own next run would
+load it and the fourth.
 check runs every panel of grafana/dashboards/netmon.json through
 clickhouse-client, as Grafana's user, with Grafana's macros filled in, and
 checks the totals, so the live view must add the last hour from the raw

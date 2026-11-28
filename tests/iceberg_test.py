@@ -214,6 +214,29 @@ def check_retention():
             [2] * len(to_iceberg.KINDS),
         )
 
+    # After days with no commit (the Pi was off), the first run compacts a
+    # day whose snapshot, current until then, is older than --keep-days. A
+    # query that planned from it a moment before must still find its files.
+    with tempfile.TemporaryDirectory() as tmp:
+        raw, warehouse = Path(tmp) / "raw", Path(tmp) / "warehouse"
+        with contextlib.redirect_stdout(io.StringIO()):
+            for hours in (26, 25):  # two loads, two files in one day
+                write_hour(raw, "pi-a", NOW - dt.timedelta(hours=hours), 3)
+                to_iceberg.convert(raw, warehouse, NOW)
+        table = to_iceberg.open_table(warehouse)
+        planned = [
+            to_iceberg.local_path(t.file.file_path) for t in table.scan().plan_files()
+        ]
+        later = dt.datetime.now(dt.UTC) + dt.timedelta(days=3)
+        done = to_iceberg.maintain(warehouse, later)
+        check("days later, maintenance compacts the day", done["days compacted"], 1)
+        check(
+            "and keeps the files of the snapshot that was current",
+            [path for path in planned if not path.exists()],
+            [],
+        )
+        check("which still reads whole", table.scan().to_arrow().num_rows, 6)
+
     timer = TOOLS.parent / "systemd" / "netmon-iceberg-maintain.timer"
     calendar = [
         line.removeprefix("OnCalendar=")

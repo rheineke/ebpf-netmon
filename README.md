@@ -447,7 +447,8 @@ installer also runs `to_iceberg.py --maintain`, which:
 
 Daily runs that keep two days hold two to three days of snapshots. On an
 upgrade from weekly maintenance, the timer catches up on the missed run as
-soon as the installer starts it, which expires the old snapshots then.
+soon as the installer starts it, or at the next 03:30 UTC if the weekly run
+was in the last day, and expires the old snapshots then.
 
 The raw files are kept, so the table can always be rebuilt from them.
 Loads and maintenance take turns through a lock file, and a run that stops
@@ -527,15 +528,18 @@ processes' rows (`traffic`) and the interfaces' (`interfaces`):
   only those days' files.
 - `netmon.traffic_live` adds rows from the last two days of raw files in
   RAW for hours not yet in Iceberg, so it is as recent as the raw files:
-  about a minute behind with the per-minute sync. It lists RAW and its host
-  folders, and below them only those two days' folders, `RAW/HOST/DAY` or
-  `RAW/DAY`. It opens only the raw files of hours not in Iceberg yet, found
-  by path against the table's last two days, so queries take about 0.7 s
-  longer on a Pi 4, whatever their range or the length of the history. Files in deeper folders show once the
-  converter loads them. An hour the converter loaded before all of it
-  arrived shows its late rows after the next run, at five past. ClickHouse
-  must be able to read every file in those folders: one it can't open
-  fails the live view's queries until the file is two days old.
+  about a minute behind with the per-minute sync. It lists RAW, then looks
+  for yesterday's and today's folders in it and in each folder in it
+  (`RAW/DAY` or `RAW/HOST/DAY`). It opens only the raw files of hours not in
+  Iceberg yet, found by path against the table's last two days, so queries
+  take about 0.7 s longer on a Pi 4, whatever their range or the length of
+  the history. Files in deeper folders show once the converter loads them.
+  An hour the converter loaded before all of it arrived shows its late rows
+  after the next run, at five past. ClickHouse must be able to enter every
+  folder directly in RAW, so keep RAW below a disk's or a share's root (no
+  `lost+found` or admin-only recycle bin in it; the installer checks), and
+  read every file in the two days' folders: one it can't open fails the
+  live view's queries until the file is two days old.
 - `netmon.interfaces` and `netmon.interfaces_live` do the same for the
   interface files.
 
