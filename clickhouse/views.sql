@@ -17,15 +17,17 @@ SELECT * FROM netmon_lake.`netmon.traffic`;
 
 -- Rows still only in raw files: the current hour and any the converter has
 -- not loaded yet. Raw files RAW/[HOST/]DAY/HH.jsonl, named as the converter
--- needs, are read for the last two UTC days only. ClickHouse skips files by
--- path without opening them, so a file is skipped when Iceberg already has
--- its host folder's hour, or with no host folder, any host's. Folders
--- starting with . # @ (Synology's #recycle, @eaDir) are skipped, and
--- DISTINCT counts rows in two copies of a file (say a pi.bak folder) once.
+-- needs, are read for the last two UTC days only: the path names those two
+-- days' folders, so ClickHouse lists only them, however long the history.
+-- It skips files by path without opening them, so a file is skipped when
+-- Iceberg already has its host folder's hour, or with no host folder, any
+-- host's. Folders starting with . # @ (Synology's #recycle, @eaDir) are
+-- skipped, and DISTINCT counts rows in two copies of a file (say a pi.bak
+-- folder) once.
 CREATE OR REPLACE VIEW netmon.traffic_raw
 DEFINER = netmon_views SQL SECURITY DEFINER AS
 WITH
-    -- Empty parts dropped: some versions report ** matches with doubled
+    -- Empty parts dropped: some versions report glob matches with doubled
     -- slashes (DAY//HH.jsonl).
     arrayFilter(p -> p != '', splitByChar('/', substring(_path, length('@RAW@') + 1)))
         AS parts,
@@ -39,7 +41,10 @@ SELECT DISTINCT toDateTime64(ts, 6, 'UTC') AS ts, host, interval_s, pid, uid,
     tcp_tx, tcp_rx, udp_tx, udp_rx, nfs_read, nfs_write, scale, nfs_fetched,
     nfs_sent
 FROM file(
-    '@RAW@/**/*.jsonl', JSONEachRow,
+    -- Both layouts, RAW/HOST/DAY and RAW/DAY, of yesterday and today (UTC).
+    concat('@RAW@/{*/,}{', toString(toDate(now('UTC')) - 1), ',',
+        toString(toDate(now('UTC'))), '}/*.jsonl'),
+    JSONEachRow,
     'ts UInt32, host String, interval_s Int32, pid Int64, uid Int64,
      comm String, tcp_tx Int64, tcp_rx Int64, udp_tx Int64, udp_rx Int64,
      nfs_read Int64, nfs_write Int64, scale Float64,
@@ -49,14 +54,18 @@ WHERE hour >= toDate(now('UTC')) - 1
     -- HH.interfaces.jsonl: the interfaces' rows, below.
     AND NOT endsWith(_path, '.interfaces.jsonl')
     AND NOT match(substring(_path, length('@RAW@') + 1), '/[.#@]')
-    AND (folder, hour) NOT IN (
-        SELECT DISTINCT arrayJoin([host, '']), toStartOfHour(ts)
+    -- Each host's loaded hours, and each hour as '/', which no host or
+    -- folder is called, for files with no host folder. ClickHouse makes one
+    -- set for both tests below, as their subqueries are the same, so the
+    -- table is read once.
+    AND (if(folder = '', '/', folder), hour) NOT IN (
+        SELECT DISTINCT arrayJoin([host, '/']), toStartOfHour(ts)
         FROM netmon_lake.`netmon.traffic`
         WHERE ts >= toDate(now('UTC')) - 1
     )
     -- Rows, too: a renamed Pi's file has both names in it.
     AND (host, toStartOfHour(toDateTime(ts, 'UTC'))) NOT IN (
-        SELECT DISTINCT host, toStartOfHour(ts)
+        SELECT DISTINCT arrayJoin([host, '/']), toStartOfHour(ts)
         FROM netmon_lake.`netmon.traffic`
         WHERE ts >= toDate(now('UTC')) - 1
     )
@@ -92,19 +101,22 @@ SELECT DISTINCT toDateTime64(ts, 6, 'UTC') AS ts, host, interval_s,
     toValidUTF8(interface) AS interface, rx_bytes, rx_packets, tx_bytes,
     tx_packets
 FROM file(
-    '@RAW@/**/*.interfaces.jsonl', JSONEachRow,
+    -- Both layouts, RAW/HOST/DAY and RAW/DAY, of yesterday and today (UTC).
+    concat('@RAW@/{*/,}{', toString(toDate(now('UTC')) - 1), ',',
+        toString(toDate(now('UTC'))), '}/*.interfaces.jsonl'),
+    JSONEachRow,
     'ts UInt32, host String, interval_s Int32, interface String,
      rx_bytes Int64, rx_packets Int64, tx_bytes Int64, tx_packets Int64'
 )
 WHERE hour >= toDate(now('UTC')) - 1
     AND NOT match(substring(_path, length('@RAW@') + 1), '/[.#@]')
-    AND (folder, hour) NOT IN (
-        SELECT DISTINCT arrayJoin([host, '']), toStartOfHour(ts)
+    AND (if(folder = '', '/', folder), hour) NOT IN (
+        SELECT DISTINCT arrayJoin([host, '/']), toStartOfHour(ts)
         FROM netmon_lake.`netmon.interfaces`
         WHERE ts >= toDate(now('UTC')) - 1
     )
     AND (host, toStartOfHour(toDateTime(ts, 'UTC'))) NOT IN (
-        SELECT DISTINCT host, toStartOfHour(ts)
+        SELECT DISTINCT arrayJoin([host, '/']), toStartOfHour(ts)
         FROM netmon_lake.`netmon.interfaces`
         WHERE ts >= toDate(now('UTC')) - 1
     )

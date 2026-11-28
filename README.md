@@ -433,13 +433,16 @@ the jobs run, and turn on root squash.
 ### Maintenance
 
 Each load commits a snapshot, which keeps the table's past versions for
-time travel and rollback. Weekly, on Sunday at 03:30 UTC, the converter's
-installer also runs `to_iceberg.py --maintain`, which:
+time travel and rollback. Every query reads the table's metadata, which
+lists each snapshot kept: with four weeks of them, about 900, each read of
+the table spent 0.1 s on it on a Pi 4 (0.2 s through the REST catalog),
+and 0.02 s with a day's. So daily, at 03:30 UTC, the converter's installer
+also runs `to_iceberg.py --maintain`, which:
 
 - compacts each finished day of up to a million rows into one Parquet
   file,
-- expires snapshots older than 28 days (`--keep-days`), so the metadata
-  that every query reads stays small, and
+- expires snapshots older than 2 days (`--keep-days`), so time travel
+  reaches back that far, and
 - deletes files that no remaining snapshot uses and are over a day old.
 
 The raw files are kept, so the table can always be rebuilt from them.
@@ -520,14 +523,14 @@ processes' rows (`traffic`) and the interfaces' (`interfaces`):
   only those days' files.
 - `netmon.traffic_live` adds rows from the last two days of raw files in
   RAW for hours not yet in Iceberg, so it is as recent as the raw files:
-  about a minute behind with the per-minute sync. It opens only the raw
-  files of hours not in Iceberg yet, found by path against the table's last
-  two days, so queries take about 0.7 s longer on a Pi 4, whatever their
-  range. It still lists every raw file to find them, and nothing deletes
-  old raw files yet, so that cost grows with the history: about 0.7 s more
-  for a year of three hosts' files. An hour the converter loaded before all
-  of it arrived shows its late rows after the next run, at five past.
-  ClickHouse must be able to read every file in RAW: one it can't open
+  about a minute behind with the per-minute sync. It lists only those two
+  days' folders, `RAW/HOST/DAY` or `RAW/DAY`, and opens only the raw files
+  of hours not in Iceberg yet, found by path against the table's last two
+  days, so queries take about 0.6 s longer on a Pi 4, whatever their range
+  or the length of the history. Files in deeper folders show once the
+  converter loads them. An hour the converter loaded before all of it
+  arrived shows its late rows after the next run, at five past. ClickHouse
+  must be able to read every file in those folders: one it can't open
   fails the live view's queries until the file is two days old.
 - `netmon.interfaces` and `netmon.interfaces_live` do the same for the
   interface files.

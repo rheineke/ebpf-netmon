@@ -1,9 +1,10 @@
-# Weekly, well away from the converter's runs at five past each hour.
+# Daily, well away from the converter's runs at five past each hour, so
+# that no snapshot outlives --keep-days by more than a day.
 [Unit]
-Description=Weekly netmon Iceberg maintenance
+Description=Daily netmon Iceberg maintenance
 
 [Timer]
-OnCalendar=Sun *-*-* 03:30:00 UTC
+OnCalendar=*-*-* 03:30:00 UTC
 Persistent=true
 
 [Install]

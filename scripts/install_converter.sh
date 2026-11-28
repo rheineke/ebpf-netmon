@@ -103,7 +103,7 @@ sudo UV_PROJECT_ENVIRONMENT=/opt/netmon/venv UV_PYTHON_DOWNLOADS=never \
   --compile-bytecode --python "${NETMON_PYTHON:-/usr/bin/python3}"
 sudo install -m 644 tools/to_iceberg.py /opt/netmon/to_iceberg.py
 
-echo "== Installing the hourly and weekly (maintenance) timers"
+echo "== Installing the hourly and daily (maintenance) timers"
 printf 'WAREHOUSE=%s\nRAW=%s\nCATALOG=%s\n' "$warehouse" "$raw" "$catalog" \
   | sudo tee /etc/default/netmon-iceberg >/dev/null
 for unit in netmon-iceberg netmon-iceberg-maintain; do

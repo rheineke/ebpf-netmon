@@ -24,9 +24,12 @@ PostgreSQL (scripts/install_postgres.sh). A catalog without the table
 adopts the newest metadata in the warehouse, so changing the URI moves the
 table to the new catalog. The old catalog then refuses to run.
 
---maintain, run weekly, compacts each finished day into one Parquet file,
-expires snapshots older than --keep-days (28), and deletes files no
-remaining snapshot uses. Time travel works back --keep-days.
+--maintain, run daily, compacts each finished day into one Parquet file,
+expires snapshots older than --keep-days (2), and deletes files no
+remaining snapshot uses. Time travel works back --keep-days. Every query
+reads the metadata, which lists each snapshot kept, so keep few: with four
+weeks' (about 900), each read of the table spent 0.1-0.2 s on it on a Pi 4,
+and 0.02 s with a day's.
 
 Runs take turns through a lock file (--lock), and a run that stops partway
 leaves a marker on this machine's disk (--marker), so the next one deletes
@@ -629,7 +632,7 @@ def delete_unreferenced(table, before):
 
 
 def maintain(
-    warehouse, now=None, keep_days=28, catalog_uri=None, on_commit=None, kind=TRAFFIC
+    warehouse, now=None, keep_days=2, catalog_uri=None, on_commit=None, kind=TRAFFIC
 ):
     """Compacts, expires and cleans the table; returns what it did. Calls
     on_commit(table) after each commit."""
@@ -677,8 +680,8 @@ def main():
     parser.add_argument(
         "--keep-days",
         type=int,
-        default=28,
-        help="with --maintain, keep snapshots this many days (default 28)",
+        default=2,
+        help="with --maintain, keep snapshots this many days (default 2)",
     )
     parser.add_argument(
         "--lock",

@@ -11,8 +11,9 @@ load writes four hours of known traffic from two hosts, ending in the
 last finished hour, with their interfaces' counters, to DIR/raw, and
 converts the first three into DIR/warehouse. It adds pi-a's first hour
 again, ten days earlier, in Iceberg only, and then spoils one of the
-converted raw files, which the live views must not open. The converter's
-own next run would load the fourth.
+converted raw files, which the live views must not open. Last, it adds an
+hour of yesterday's, out of the dashboard's range, in RAW/DAY with no host
+folder. The converter's own next run would load it and the fourth.
 check runs every panel of grafana/dashboards/netmon.json through
 clickhouse-client, as Grafana's user, with Grafana's macros filled in, and
 checks the totals, so the live view must add the last hour from the raw
@@ -61,6 +62,7 @@ for counts in INTERFACES.values():
     counts.append(("veth1a2b3c", 10_000, 9, 10_000, 9))
 COVERAGE = {"pi-a": 1.0, "pi-b": 0.5}
 OLD_DAYS = 10  # old_hour's offset: outside the live views' last two days
+FLAT_ROWS = 2  # yesterday_flat's, per table
 START = None  # the first hour; load picks it, the others read it from DIR
 CATALOG = os.environ.get("NETMON_TEST_CATALOG")
 
@@ -152,9 +154,11 @@ def load(test_dir):
                         f.write(json.dumps(row) + "\n")
     old_table(test_dir, start)
     # Copies of pi-a's last hour, still only in raw files: a backup, which
-    # must count once, and folders to skip, each with a row of its own.
+    # must count once, and folders to skip, each with a row of its own, as
+    # host folders and below them.
     path = test_dir / "raw" / "pi-a" / f"{hour:%Y-%m-%d}" / f"{hour:%H}.jsonl"
-    for folder in ("pi-a.bak", "#recycle/pi-a", "@eaDir/pi-a", ".snapshot/pi-a"):
+    skip = ("#recycle", "@eaDir", ".snapshot")
+    for folder in ("pi-a.bak", *skip, *(f"{folder}/pi-a" for folder in skip)):
         copy = test_dir / "raw" / folder / path.relative_to(path.parents[1])
         copy.parent.mkdir(parents=True, exist_ok=True)
         text = path.read_text()
@@ -193,6 +197,39 @@ def spoil_converted(test_dir):
         path = test_dir / "raw" / "pi-a" / f"{START:%Y-%m-%d}" / name
         with open(path, "a") as f:
             f.write("not json\n" * 200)
+
+
+def yesterday_flat(test_dir):
+    """Writes an hour of pi-a's from yesterday (UTC), at noon, in RAW/DAY,
+    as a Pi's own RAW has it, with no host folder: the live views list
+    yesterday's folders as well as today's, in both layouts. Its process and
+    interface are called flat, to count them."""
+    noon = dt.datetime.now(dt.UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+    noon -= dt.timedelta(days=1)
+    day = test_dir / "raw" / f"{noon:%Y-%m-%d}"
+    day.mkdir(parents=True, exist_ok=True)
+    (test_dir / "flat_day").write_text(f"{noon:%Y-%m-%d}")
+    ts = [int(noon.timestamp()) + 600 * i for i in range(FLAT_ROWS)]
+    common = {"host": "pi-a", "interval_s": 10}
+    with open(day / f"{noon:%H}.jsonl", "w") as f:
+        for t in ts:
+            row = {"ts": t} | common | {"pid": 300, "uid": 0, "comm": "flat"}
+            f.write(json.dumps(row | {"scale": SCALE} | COUNTERS) + "\n")
+    with open(day / f"{noon:%H}.interfaces.jsonl", "w") as f:
+        for t in ts:
+            row = {"ts": t} | common | {"interface": "flat0"}
+            f.write(json.dumps(row | dict.fromkeys(IFACE_COUNTERS, 1)) + "\n")
+
+
+def flat_rows(test_dir, table, where):
+    """yesterday_flat's rows the live view of table should have: all of them,
+    unless midnight (UTC) passed since load, so that their day left the live
+    views' two, before the converter loaded them."""
+    day = dt.date.fromisoformat((test_dir / "flat_day").read_text())
+    if day >= dt.datetime.now(dt.UTC).date() - dt.timedelta(days=1):
+        return FLAT_ROWS
+    sql = f"SELECT count() AS n FROM netmon.{table} WHERE {where}"
+    return FLAT_ROWS if int(query(sql)[0]["n"]) else 0
 
 
 def stray(test_dir):
@@ -272,18 +309,31 @@ def check(test_dir):
     # The live view would hide a stale table, so check it by itself too.
     want = int((test_dir / "iceberg_rows.traffic").read_text())
     check_eq("Iceberg rows, as the converter left them", int(iceberg), want)
+    flat = flat_rows(test_dir, "traffic", "comm = 'flat'")
     live = query("SELECT count() AS n FROM netmon.traffic_live")[0]["n"]
-    check_eq("live rows", int(live), HOURS * ROWS * 2 + old)
+    check_eq("live rows", int(live), HOURS * ROWS * 2 + old + flat)
+    sql = "SELECT count() AS n FROM netmon.traffic_live WHERE comm = 'flat'"
+    check_eq("yesterday's rows with no host folder", int(query(sql)[0]["n"]), flat)
     iceberg = query("SELECT count() AS n FROM netmon.interfaces")[0]["n"]
     want = int((test_dir / "iceberg_rows.interfaces").read_text())
     check_eq("Iceberg interface rows, as the converter left them", int(iceberg), want)
+    flat_interfaces = flat_rows(test_dir, "interfaces", "interface = 'flat0'")
     live = query("SELECT count() AS n FROM netmon.interfaces_live")[0]["n"]
-    check_eq("live interface rows", int(live), (HOURS * ROWS * 2 + old) * 3)
+    want = (HOURS * ROWS * 2 + old) * 3 + flat_interfaces
+    check_eq("live interface rows", int(live), want)
+    sql = "SELECT count() AS n FROM netmon.interfaces_live WHERE interface = 'flat0'"
+    check_eq("yesterday's interface rows", int(query(sql)[0]["n"]), flat_interfaces)
     hosts = [r["host"] for r in query(dash["templating"]["list"][0]["query"])]
     check_eq("host variable", hosts, ["pi-a", "pi-b"])
     for panel in dash["panels"]:
-        rows = query(panel["targets"][0]["rawSql"])
+        sql = panel["targets"][0]["rawSql"]
+        rows = query(sql)
         title = panel["title"]
+        # Each read of a live view lists and reads raw files and the table.
+        reads = {
+            v: sql.count(v) for v in ("netmon.traffic_live", "netmon.interfaces_live")
+        }
+        check_eq(f"{title}: reads each live view once at most", max(reads.values()), 1)
         if panel["type"] == "timeseries":
             # 0 is a time series, one line per series; 1, a table, is one line.
             check_eq(f"{title}: format", panel["targets"][0]["format"], 0)
@@ -333,7 +383,7 @@ def check(test_dir):
     check_bucket_rates(dash)
     check_alerts()
     check_pruned()
-    check_locked_down(test_dir)
+    check_locked_down(test_dir, flat)
     print("PASS")
 
 
@@ -364,9 +414,10 @@ def profile_events(sql):
 def check_pruned():
     """A query's time range reaches each Iceberg table through the views, so
     a range with no rows opens none of its data files, and the live views
-    look for hours not loaded yet in the last two days only. A view that runs
-    as another user stops the range on ClickHouse 26.11 and later, which then
-    open every file of the table, so only the views of raw files may."""
+    look for hours not loaded yet in the last two days only, reading the
+    table once for both of their tests. A view that runs as another user
+    stops the range on ClickHouse 26.11 and later, which then open every
+    file of the table, so only the views of raw files may."""
     sql = "SELECT name, extract(create_table_query, 'SQL SECURITY ([A-Z]+)')"
     sql += " AS s FROM system.tables WHERE database = 'netmon'"
     got = {r["name"]: r["s"] for r in query(sql)}
@@ -391,14 +442,14 @@ def check_pruned():
                 check_eq(f"{name}: {files} files pruned", pruned, files)
                 check_eq(f"{name}: files read", events.get(found, 0), 0)
             elif view.endswith("_live"):
-                # And each of its raw rows' two subqueries old_hour's file.
-                want = f"{files} + 2 files pruned"
-                check_eq(f"{name}: {want}", pruned >= files + 2, True)
+                # And its raw rows' one set, old_hour's file.
+                check_eq(f"{name}: {files} + 1 files pruned", pruned, files + 1)
             else:
-                check_eq(f"{view}: old_hour's file pruned twice", pruned >= 2, True)
+                # Once: the two subqueries, the same, make one set.
+                check_eq(f"{view}: old_hour's file pruned once", pruned, 1)
 
 
-def check_locked_down(test_dir):
+def check_locked_down(test_dir, flat):
     """Grafana's user can't reach files, URLs or its limits but by the views
     and the Iceberg tables, and can set the time limits Grafana's plugin
     asks for."""
@@ -432,7 +483,7 @@ def check_locked_down(test_dir):
     for seconds in (64, 34):
         sql = "SELECT count() AS n FROM netmon.traffic_live"
         sql += f" SETTINGS max_execution_time = {seconds}"
-        want = HOURS * ROWS * 2 + ROWS  # and old_hour's
+        want = HOURS * ROWS * 2 + ROWS + flat  # and old_hour's, yesterday's
         check_eq(f"max_execution_time {seconds}", query(sql)[0]["n"], want)
 
 
@@ -537,6 +588,7 @@ if __name__ == "__main__":
         convert(test_dir, HOURS - 1)  # the last hour stays raw
         old_hour(test_dir)
         spoil_converted(test_dir)
+        yesterday_flat(test_dir)
     elif sys.argv[1] == "convert":
         convert(test_dir, HOURS)
     elif sys.argv[1] == "maintain":

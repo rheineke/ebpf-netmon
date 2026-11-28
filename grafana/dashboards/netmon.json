@@ -215,7 +215,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -271,7 +271,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((tcp_tx + udp_tx) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((tcp_tx + udp_tx) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((tcp_tx + udp_tx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -327,7 +327,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((tcp_rx + udp_rx) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((tcp_rx + udp_rx) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((tcp_rx + udp_rx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -383,7 +383,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((nfs_read) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((nfs_read) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((nfs_read) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -439,7 +439,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((nfs_write) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((nfs_write) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((nfs_write) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -495,7 +495,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((nfs_fetched) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((nfs_fetched) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((nfs_fetched) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s",
@@ -552,7 +552,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT comm FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY comm ORDER BY sum((nfs_sent) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n  sum((nfs_sent) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND comm IN top\nGROUP BY time, comm ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((nfs_sent) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s",
@@ -609,7 +609,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step,\n  top AS (\n  SELECT toString(uid) FROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n  GROUP BY toString(uid) ORDER BY sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) DESC LIMIT 10\n)\nSELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, toString(uid),\n  sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) / step AS bytes_per_s\nFROM netmon.traffic_live\nWHERE host IN (${host:singlequote}) AND $__timeFilter(ts) AND toString(uid) IN top\nGROUP BY time, toString(uid) ORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, `toString(uid)`, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, `toString(uid)`, bytes,\n    dense_rank() OVER (ORDER BY total DESC, `toString(uid)`) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, toString(uid),\n      sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY toString(uid)) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, toString(uid)\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
