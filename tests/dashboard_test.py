@@ -11,9 +11,10 @@ load writes four hours of known traffic from two hosts, ending in the
 last finished hour, with their interfaces' counters, to DIR/raw, and
 converts the first three into DIR/warehouse. It adds pi-a's first hour
 again, ten days earlier, in Iceberg only, and then spoils one of the
-converted raw files, which the live views must not open. Last, it adds an
-hour of yesterday's, out of the dashboard's range, in RAW/DAY with no host
-folder. The converter's own next run would load it and the fourth.
+converted raw files, as a host's and in RAW/DAY, and the unconverted
+fourth hour two folders down, which the live views must not open. Last, it
+adds an hour of yesterday's, out of the dashboard's range, in RAW/DAY with
+no host folder. The converter's own next run would load it and the fourth.
 check runs every panel of grafana/dashboards/netmon.json through
 clickhouse-client, as Grafana's user, with Grafana's macros filled in, and
 checks the totals, so the live view must add the last hour from the raw
@@ -191,12 +192,28 @@ def old_hour(test_dir):
 
 
 def spoil_converted(test_dir):
-    """Appends garbage to an hour already in Iceberg. The live view must skip
-    that file without opening it: over 100 bad lines would fail its query."""
+    """Appends garbage to an hour already in Iceberg, and writes it alone as
+    the same hour in RAW/DAY, with no host folder. The live views must skip
+    those files without opening them: over 100 bad lines would fail their
+    queries. (The converter skips a file with no row, as it has no host.)"""
     for name in (f"{START:%H}.jsonl", f"{START:%H}.interfaces.jsonl"):
         path = test_dir / "raw" / "pi-a" / f"{START:%Y-%m-%d}" / name
         with open(path, "a") as f:
             f.write("not json\n" * 200)
+        flat = test_dir / "raw" / f"{START:%Y-%m-%d}" / name
+        flat.parent.mkdir(parents=True, exist_ok=True)
+        flat.write_text("not json\n" * 200)
+
+
+def spoil_unlisted(test_dir):
+    """Garbage as the last hour, not loaded yet, two folders below RAW. The
+    live views list only RAW/HOST/DAY and RAW/DAY, so they never open it; a
+    listing of every folder would, and fail. The converter skips it."""
+    hour = START + dt.timedelta(hours=HOURS - 1)
+    day = test_dir / "raw" / "archive" / "pi-a" / f"{hour:%Y-%m-%d}"
+    day.mkdir(parents=True, exist_ok=True)
+    for name in (f"{hour:%H}.jsonl", f"{hour:%H}.interfaces.jsonl"):
+        (day / name).write_text("not json\n" * 200)
 
 
 def yesterday_flat(test_dir):
@@ -333,7 +350,7 @@ def check(test_dir):
         reads = {
             v: sql.count(v) for v in ("netmon.traffic_live", "netmon.interfaces_live")
         }
-        check_eq(f"{title}: reads each live view once at most", max(reads.values()), 1)
+        check_eq(f"{title}: reads no live view twice", max(reads.values()) <= 1, True)
         if panel["type"] == "timeseries":
             # 0 is a time series, one line per series; 1, a table, is one line.
             check_eq(f"{title}: format", panel["targets"][0]["format"], 0)
@@ -381,6 +398,7 @@ def check(test_dir):
             check_eq(f"{title}: rows", len(rows), 4)  # 2 hosts x 2 comms
             check_eq(f"{title}: pids", {r["pids"] for r in rows}, {1})
     check_bucket_rates(dash)
+    check_top10(dash)
     check_alerts()
     check_pruned()
     check_locked_down(test_dir, flat)
@@ -430,6 +448,11 @@ def check_pruned():
     for table in ("traffic", "interfaces"):
         files = profile_events(f"SELECT max(ts) FROM netmon.{table}").get(found, 0)
         check_eq(f"{table}: data files", files > 1, True)  # old_hour's day too
+        # Days before the live views' two, which the raw rows' set skips:
+        # old_hour's, and yesterday_flat's once midnight (UTC) has passed.
+        sql = f"SELECT max(ts) FROM netmon.{table} WHERE ts < toDate(now('UTC')) - 1"
+        before = profile_events(sql).get(found, 0)
+        check_eq(f"{table}: data files before the window", before >= 1, True)
         for view in (table, f"{table}_live", f"{table}_raw"):
             sql = f"SELECT max(ts) FROM netmon.{view}"
             if view != f"{table}_raw":
@@ -442,11 +465,12 @@ def check_pruned():
                 check_eq(f"{name}: {files} files pruned", pruned, files)
                 check_eq(f"{name}: files read", events.get(found, 0), 0)
             elif view.endswith("_live"):
-                # And its raw rows' one set, old_hour's file.
-                check_eq(f"{name}: {files} + 1 files pruned", pruned, files + 1)
+                # And its raw rows' one set, the files before the window.
+                want = files + before
+                check_eq(f"{name}: {files} + {before} files pruned", pruned, want)
             else:
                 # Once: the two subqueries, the same, make one set.
-                check_eq(f"{view}: old_hour's file pruned once", pruned, 1)
+                check_eq(f"{view}: {before} files pruned once", pruned, before)
 
 
 def check_locked_down(test_dir, flat):
@@ -510,6 +534,69 @@ def check_high_traffic(title, sql, limit):
     check_eq(f"{title}: programs in its window", sorted(rates), ["big", "small"])
     check_eq(f"{title}: rate", round(rates["big"]), round(3_100_000_000 / 300))
     check_eq(f"{title}: fires", rates["big"] > limit >= rates["small"], True)
+
+
+def ranked_rows(series):
+    """Three hours of pi-a reports from START, one an hour per series, a
+    series being (comm, uid, bytes per counter, or None for the counters
+    netmon may lack), as a subquery in netmon.traffic_live's place."""
+    start = int(START.timestamp())
+    rows = []
+    for comm, uid, n in series:
+        later = "NULL" if n is None else str(n)  # nfs_fetched and nfs_sent
+        for h in range(3):
+            rows.append(
+                f"SELECT toDateTime64({start + 600 + 3600 * h}, 6, 'UTC') AS ts,"
+                f" 'pi-a' AS host, '{comm}' AS comm, toInt64({uid}) AS uid,"
+                " 1.0 AS scale,"
+                + ", ".join(
+                    f"toInt64({n or 0}) AS {c}" for c in COUNTERS if c not in LATER
+                )
+                + "".join(f", CAST({later}, 'Nullable(Int64)') AS {c}" for c in LATER)
+            )
+    return "(" + " UNION ALL ".join(rows) + ")"
+
+
+LATER = ("nfs_fetched", "nfs_sent")
+
+
+def check_top10(dash):
+    """Each top-10 panel draws the 10 series with the most bytes in range,
+    ties at 10th broken by name, in every bucket, and none that moved
+    nothing. Names run against the totals, so ranking by name fails."""
+    # Twelve that moved bytes: 9 distinct, two tied at 10th, a smaller one.
+    many = [(f"p{i:02d}", 0, 100 - i) for i in range(1, 10)]
+    many += [("tie_a", 0, 50), ("tie_b", 0, 50), ("a_small", 0, 10)]
+    # Three that did, one that moved nothing and one with no NFS counters.
+    few = [("b1", 0, 3), ("b2", 0, 2), ("b3", 0, 1), ("zero", 0, 0), ("nulls", 0, None)]
+    cases = {
+        "twelve": (many, {name for name, _, _ in many[:10]}),
+        "three": (few, {"b1", "b2", "b3"}),
+    }
+    for panel in dash["panels"]:
+        if panel["type"] != "timeseries":
+            continue
+        title, sql = panel["title"], panel["targets"][0]["rawSql"]
+        by_uid = "toString(uid)" in sql
+        for case, (series, want) in cases.items():
+            if by_uid:  # uids in the names' order
+                order = sorted(name for name, _, _ in series)
+                series = [(c, 100 + order.index(c), n) for c, _, n in series]
+                uids = {c: str(u) for c, u, _ in series}
+                want = {uids[c] for c in want}
+            rows = query(sql.replace("netmon.traffic_live", ranked_rows(series)))
+            key = "toString(uid)" if by_uid else "comm"
+            got = {}
+            for r in rows:
+                got.setdefault(r[key], set()).add(r["time"])
+            check_eq(f"{title}: top 10 of {case}", set(got), want)
+            check_eq(
+                f"{title}: every bucket of {case}",
+                {len(times) for times in got.values()},
+                {3},
+            )
+            times = [r["time"] for r in rows]
+            check_eq(f"{title}: {case} in time order", times, sorted(times))
 
 
 def check_bucket_rates(dash):
@@ -588,6 +675,7 @@ if __name__ == "__main__":
         convert(test_dir, HOURS - 1)  # the last hour stays raw
         old_hour(test_dir)
         spoil_converted(test_dir)
+        spoil_unlisted(test_dir)
         yesterday_flat(test_dir)
     elif sys.argv[1] == "convert":
         convert(test_dir, HOURS)

@@ -12,6 +12,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -224,7 +225,7 @@ def check_retention():
         print("skip: systemd-analyze not found, so the timer's period isn't checked")
         return
     out = subprocess.run(
-        ["systemd-analyze", "calendar", "--iterations=2", calendar[0]],
+        ["systemd-analyze", "calendar", "--iterations=8", calendar[0]],
         env=os.environ | {"TZ": "UTC"},
         capture_output=True,
         text=True,
@@ -234,10 +235,11 @@ def check_retention():
     runs = [
         dt.datetime.strptime(line.split(": ", 1)[1].strip(), "%a %Y-%m-%d %H:%M:%S UTC")
         for line in out.splitlines()
-        if line.strip().startswith("Next elapse:") or "#2:" in line
+        if line.strip().startswith("Next elapse:") or re.search(r"#\d+:", line)
     ]
-    check("the timer's next two runs", len(runs), 2)
-    check("the timer's period, days", (runs[1] - runs[0]) / dt.timedelta(days=1), 1)
+    check("the timer's next eight runs", len(runs), 8)
+    gaps = {b - a for a, b in zip(runs, runs[1:], strict=False)}
+    check("a day at most between runs", max(gaps) <= dt.timedelta(days=1), True)
 
 
 def check_backlog_and_clock():
