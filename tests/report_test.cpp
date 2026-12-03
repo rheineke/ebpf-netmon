@@ -190,11 +190,35 @@ void test_json_row()
 	      "a row's total leaves out NFS's TCP");
 }
 
+void test_merge_cpus()
+{
+	std::vector<netmon_traffic> cpus(4);
+	check(merge_cpus(cpus).bytes[NETMON_TCP_TX] == 0 &&
+		      !merge_cpus(cpus).comm[0],
+	      "no CPU counted: nothing, unnamed");
+	cpus[0].bytes[NETMON_TCP_TX] = 5;
+	cpus[0].uid = 0;
+	std::strcpy(cpus[0].comm, "sudo");
+	cpus[2].bytes[NETMON_TCP_TX] = 100;
+	cpus[2].bytes[NETMON_NFS_FETCHED] = 7;
+	cpus[2].uid = 1000;
+	std::strcpy(cpus[2].comm, "curl");
+	cpus[3].bytes[NETMON_TCP_RX] = 900;  // counted, but not named (yet)
+	netmon_traffic sum = merge_cpus(cpus);
+	check(sum.bytes[NETMON_TCP_TX] == 105 &&
+		      sum.bytes[NETMON_TCP_RX] == 900 &&
+		      sum.bytes[NETMON_NFS_FETCHED] == 7,
+	      "each CPU's counts added up");
+	check(sum.uid == 1000 && std::string(sum.comm) == "curl",
+	      "named as the CPU that counted the most, of those that named it");
+}
+
 }  // namespace
 
 int main()
 {
 	test_json_row();
+	test_merge_cpus();
 	test_deltas();
 	test_walk_restart();
 	test_interval_seconds();

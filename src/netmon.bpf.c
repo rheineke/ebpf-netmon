@@ -29,20 +29,28 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define MSG_PEEK 0x2
 #define MSG_ERRQUEUE 0x2000
 
-/* Keyed by tgid. LRU so exited processes age out without user-space cleanup. */
+/*
+ * Keyed by tgid. LRU so exited processes age out without user-space cleanup.
+ * A counter for each CPU, as HRT's, so threads of one process on several
+ * CPUs never contend for its entry; user space adds them up. That costs
+ * max_entries values for every CPU: about 7 MB on a Pi 4's four.
+ */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 16384);
 	__type(key, __u32);
 	__type(value, struct netmon_traffic);
 } traffic SEC(".maps");
 
 /*
- * Adds bytes to process tgid's counter. A new entry is named uid and comm.
- * With refresh, so is an existing one: the owner as of now, as the process
- * may have dropped privileges, or be a new one that reused an exited one's
- * pid. Without it, from a kernel thread, the names saved earlier don't
- * replace newer ones.
+ * Adds bytes to process tgid's counter on this CPU. A new entry is named
+ * uid and comm, and so is this CPU's part of an entry another CPU made, which
+ * starts empty. With refresh, so is an existing one: the owner as of now, as
+ * the process may have dropped privileges, or be a new one that reused an
+ * exited one's pid. Without it, from a kernel thread, the names saved earlier
+ * don't replace newer ones. Only this CPU writes its part, and while a
+ * kprobe or tracepoint program runs, the kernel skips any other that fires
+ * on its CPU (the skipped calls netmon logs), so a plain add will do.
  */
 static __always_inline int add_bytes(__u32 tgid, __u32 uid,
 				     const char comm[NETMON_COMM_LEN],
@@ -58,11 +66,11 @@ static __always_inline int add_bytes(__u32 tgid, __u32 uid,
 		t = bpf_map_lookup_elem(&traffic, &tgid);
 		if (!t)
 			return 0;
-	} else if (refresh) {
+	} else if (refresh || !t->comm[0]) {
 		t->uid = uid;
 		__builtin_memcpy(t->comm, comm, sizeof(t->comm));
 	}
-	__sync_fetch_and_add(&t->bytes[counter], bytes);
+	t->bytes[counter] += bytes;
 	return 0;
 }
 

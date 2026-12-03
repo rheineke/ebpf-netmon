@@ -140,15 +140,20 @@ std::string human(unsigned long long bytes)
 	return buf;
 }
 
-// The bytes each process moved since the previous call, read from the map.
-std::vector<Row> collect_map(int map_fd, Totals &prev, bool use_proc)
+// The bytes each process moved since the previous call, read from the map,
+// which has each CPU's counts. cpus is a buffer of a value for each.
+std::vector<Row> collect_map(int map_fd, std::vector<netmon_traffic> &cpus,
+			     Totals &prev, bool use_proc)
 {
 	return collect(
 		[map_fd](const unsigned int *key, unsigned int *next) {
 			return bpf_map_get_next_key(map_fd, key, next) == 0;
 		},
-		[map_fd](unsigned int key, netmon_traffic &value) {
-			return bpf_map_lookup_elem(map_fd, &key, &value) == 0;
+		[map_fd, &cpus](unsigned int key, netmon_traffic &value) {
+			if (bpf_map_lookup_elem(map_fd, &key, cpus.data()) != 0)
+				return false;
+			value = merge_cpus(cpus);
+			return true;
 		},
 		[use_proc](unsigned int pid, const char *bpf_comm) {
 			return process_name(pid, bpf_comm, use_proc);
@@ -646,13 +651,22 @@ int run(netmon_bpf *skel, const Options &opts)
 	std::signal(SIGTERM, on_signal);
 
 	int map_fd = bpf_map__fd(skel->maps.traffic);
+	int ncpus = libbpf_num_possible_cpus();
+	if (ncpus < 1) {
+		std::fprintf(stderr, "netmon: can't count the CPUs\n");
+		return 1;
+	}
+	// A value for each CPU; the kernel pads each to 8 bytes, as the
+	// struct's alignment already does.
+	static_assert(sizeof(netmon_traffic) % 8 == 0);
+	std::vector<netmon_traffic> cpus(ncpus);
 	const bool use_proc = in_initial_pid_namespace();
 	Totals prev;
 	// Report only traffic from now on. A table starts at a boundary, so its
 	// first report covers a whole interval; files count from the start.
 	if (!opts.json)
 		sleep_to_boundary(opts.interval_s);
-	collect_map(map_fd, prev, use_proc);
+	collect_map(map_fd, cpus, prev, use_proc);
 	// Counting: under systemd (Type=notify), `systemctl start` returns now.
 	if (!notify_ready(std::getenv("NOTIFY_SOCKET")))
 		std::fprintf(stderr,
@@ -690,7 +704,7 @@ int run(netmon_bpf *skel, const Options &opts)
 			continue;  // the map keeps counting
 		}
 		++reports;
-		auto rows = collect_map(map_fd, prev, use_proc);
+		auto rows = collect_map(map_fd, cpus, prev, use_proc);
 		int interval_s = interval_seconds(Clock::now() - last_report);
 		last_report = Clock::now();
 		if (opts.sample)

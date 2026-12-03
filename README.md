@@ -60,6 +60,12 @@ against tracefs. Without the tracepoints, or with another layout, it exits
 saying why rather than run without TCP and UDP. In a container it mounts
 tracefs itself, which needs `--privileged`.
 
+Each process's counters are kept for each CPU, as HRT's are, so threads of
+one process moving data on several CPUs never contend for them; netmon adds
+them up when it reads them, and names a row as the CPU that counted the
+most of it. The map holds 16384 processes for each CPU: about 7 MB on a
+Pi 4's four.
+
 Traffic over loopback (`127.0.0.1`, say Grafana querying ClickHouse on the
 same Pi) counts as both sent and received, as each end is a process here.
 So does traffic through a VPN run as a process (Tailscale, wireguard-go,
