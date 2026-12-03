@@ -115,7 +115,7 @@ jobs:
           [ "$(systemctl show -p User --value netmon-iceberg.service)" = netmon ] \
             || fail "the converter doesn't run as netmon"
           # The installer's run, the first; the timer's may follow.
-          for table in traffic interfaces; do
+          for table in traffic interfaces router; do
             added=$(sudo journalctl -u netmon-iceberg.service -o cat \
               | sed -n "/^added [0-9]* rows to netmon.$table\$/{s/^added \([0-9]*\) .*/\1/p;q;}")
             [ "${added:-0}" -gt 0 ] || fail "the netmon run loaded nothing into $table"
