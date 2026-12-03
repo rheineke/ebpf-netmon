@@ -55,6 +55,17 @@ jobs:
           fi
           sudo mv $tables/interfaces.away $tables/interfaces
           .venv/bin/python tests/dashboard_test.py check /var/lib/netmon-test
+          # A folder in RAW that ClickHouse can't enter would fail every live
+          # query, so the installer refuses it, and keeps the views.
+          sudo mkdir -m 700 /var/lib/netmon-test/raw/lost+found
+          if scripts/install_clickhouse.sh /var/lib/netmon-test/warehouse \
+            /var/lib/netmon-test/raw 2>install.err; then
+            echo "FAIL: installed with a folder in RAW ClickHouse can't enter" >&2
+            exit 1
+          fi
+          grep -q "raw/lost+found" install.err || { cat install.err >&2; exit 1; }
+          sudo rmdir /var/lib/netmon-test/raw/lost+found
+          .venv/bin/python tests/dashboard_test.py check /var/lib/netmon-test
           sudo .venv/bin/python tests/dashboard_test.py convert /var/lib/netmon-test
           .venv/bin/python tests/dashboard_test.py check /var/lib/netmon-test
           sudo .venv/bin/python tests/dashboard_test.py maintain /var/lib/netmon-test

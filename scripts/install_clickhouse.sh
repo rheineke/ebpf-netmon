@@ -139,6 +139,17 @@ for column in nfs_fetched nfs_sent; do
     exit 1
   fi
 done
+# The live views look for the last two days' folders in RAW and in each
+# folder in it, and fail if ClickHouse can't enter one (a disk's lost+found,
+# a share's admin-only #recycle).
+# From /, which the clickhouse user can enter, unlike this checkout.
+if ! shut=$(cd / && sudo -u clickhouse find -L "$raw" -mindepth 1 -maxdepth 1 \
+  -type d ! -executable 2>&1) || [ -n "$shut" ]; then
+  echo "ClickHouse can't enter every folder in $raw, so the live views would fail:" >&2
+  echo "$shut" >&2
+  echo "keep RAW below a disk's or a share's root, or let the clickhouse user in" >&2
+  exit 1
+fi
 sed -e "s|@RAW@|$raw|g" clickhouse/views.sql | clickhouse-client --multiquery
 clickhouse-client --user grafana -q \
   'SELECT host, count() AS rows, max(ts) AS latest FROM netmon.traffic_live GROUP BY host'

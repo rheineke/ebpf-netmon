@@ -11,8 +11,11 @@ load writes four hours of known traffic from two hosts, ending in the
 last finished hour, with their interfaces' counters, to DIR/raw, and
 converts the first three into DIR/warehouse. It adds pi-a's first hour
 again, ten days earlier, in Iceberg only, and then spoils one of the
-converted raw files, which the live views must not open. The converter's
-own next run would load the fourth.
+converted raw files, as a host's and in RAW/DAY, and the unconverted
+fourth hour a folder deeper than RAW/HOST/DAY, which the live views must
+not open. Last, it adds an hour of yesterday's, out of the dashboard's
+range, in RAW/DAY with no host folder. The converter's own next run would
+load it and the fourth.
 check runs every panel of grafana/dashboards/netmon.json through
 clickhouse-client, as Grafana's user, with Grafana's macros filled in, and
 checks the totals, so the live view must add the last hour from the raw
@@ -61,6 +64,7 @@ for counts in INTERFACES.values():
     counts.append(("veth1a2b3c", 10_000, 9, 10_000, 9))
 COVERAGE = {"pi-a": 1.0, "pi-b": 0.5}
 OLD_DAYS = 10  # old_hour's offset: outside the live views' last two days
+FLAT_ROWS = 2  # yesterday_flat's, per table
 START = None  # the first hour; load picks it, the others read it from DIR
 CATALOG = os.environ.get("NETMON_TEST_CATALOG")
 
@@ -152,9 +156,12 @@ def load(test_dir):
                         f.write(json.dumps(row) + "\n")
     old_table(test_dir, start)
     # Copies of pi-a's last hour, still only in raw files: a backup, which
-    # must count once, and folders to skip, each with a row of its own.
+    # must count once, and folders to skip, each with a row of its own: as
+    # host folders, which the live views list and skip, and below them,
+    # which only the converter lists.
     path = test_dir / "raw" / "pi-a" / f"{hour:%Y-%m-%d}" / f"{hour:%H}.jsonl"
-    for folder in ("pi-a.bak", "#recycle/pi-a", "@eaDir/pi-a", ".snapshot/pi-a"):
+    skip = ("#recycle", "@eaDir", ".snapshot")
+    for folder in ("pi-a.bak", *skip, *(f"{folder}/pi-a" for folder in skip)):
         copy = test_dir / "raw" / folder / path.relative_to(path.parents[1])
         copy.parent.mkdir(parents=True, exist_ok=True)
         text = path.read_text()
@@ -187,12 +194,64 @@ def old_hour(test_dir):
 
 
 def spoil_converted(test_dir):
-    """Appends garbage to an hour already in Iceberg. The live view must skip
-    that file without opening it: over 100 bad lines would fail its query."""
+    """Appends garbage to an hour already in Iceberg, and writes it alone as
+    the same hour in RAW/DAY, with no host folder. The live views must skip
+    those files without opening them: over 100 bad lines would fail their
+    queries. (The converter skips a file with no row, as it has no host.)"""
     for name in (f"{START:%H}.jsonl", f"{START:%H}.interfaces.jsonl"):
         path = test_dir / "raw" / "pi-a" / f"{START:%Y-%m-%d}" / name
         with open(path, "a") as f:
             f.write("not json\n" * 200)
+        flat = test_dir / "raw" / f"{START:%Y-%m-%d}" / name
+        flat.parent.mkdir(parents=True, exist_ok=True)
+        flat.write_text("not json\n" * 200)
+
+
+def spoil_unlisted(test_dir):
+    """Garbage as the last hour, not loaded yet, in RAW/archive/HOST/DAY, a
+    folder deeper than RAW/HOST/DAY. The live views list only RAW/HOST/DAY
+    and RAW/DAY, so they never open it; a listing of every folder would, and
+    fail. The converter skips it."""
+    hour = START + dt.timedelta(hours=HOURS - 1)
+    day = test_dir / "raw" / "archive" / "pi-a" / f"{hour:%Y-%m-%d}"
+    day.mkdir(parents=True, exist_ok=True)
+    for name in (f"{hour:%H}.jsonl", f"{hour:%H}.interfaces.jsonl"):
+        (day / name).write_text("not json\n" * 200)
+
+
+def yesterday_flat(test_dir):
+    """Writes an hour of pi-a's from yesterday (UTC), at noon, in RAW/DAY,
+    as a Pi's own RAW has it, with no host folder: the live views list
+    yesterday's folders as well as today's, in both layouts. Its process and
+    interface are called flat, to count them."""
+    noon = dt.datetime.now(dt.UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+    noon -= dt.timedelta(days=1)
+    day = test_dir / "raw" / f"{noon:%Y-%m-%d}"
+    day.mkdir(parents=True, exist_ok=True)
+    (test_dir / "flat_day").write_text(f"{noon:%Y-%m-%d}")
+    ts = [int(noon.timestamp()) + 600 * i for i in range(FLAT_ROWS)]
+    common = {"host": "pi-a", "interval_s": 10}
+    with open(day / f"{noon:%H}.jsonl", "w") as f:
+        for t in ts:
+            row = {"ts": t} | common | {"pid": 300, "uid": 0, "comm": "flat"}
+            f.write(json.dumps(row | {"scale": SCALE} | COUNTERS) + "\n")
+    with open(day / f"{noon:%H}.interfaces.jsonl", "w") as f:
+        for t in ts:
+            row = {"ts": t} | common | {"interface": "flat0"}
+            f.write(json.dumps(row | dict.fromkeys(IFACE_COUNTERS, 1)) + "\n")
+
+
+def flat_rows(test_dir, table, where):
+    """yesterday_flat's rows the live view of table should have: all of them,
+    unless midnight (UTC) passed since load, so that their day left the live
+    views' two, before the converter loaded them."""
+    day = dt.date.fromisoformat((test_dir / "flat_day").read_text())
+    # The server's date, which decides the views' two days.
+    today = query("SELECT toString(toDate(now('UTC'))) AS d")[0]["d"]
+    if day >= dt.date.fromisoformat(today) - dt.timedelta(days=1):
+        return FLAT_ROWS
+    sql = f"SELECT count() AS n FROM netmon.{table} WHERE {where}"
+    return FLAT_ROWS if int(query(sql)[0]["n"]) else 0
 
 
 def stray(test_dir):
@@ -272,18 +331,31 @@ def check(test_dir):
     # The live view would hide a stale table, so check it by itself too.
     want = int((test_dir / "iceberg_rows.traffic").read_text())
     check_eq("Iceberg rows, as the converter left them", int(iceberg), want)
+    flat = flat_rows(test_dir, "traffic", "comm = 'flat'")
     live = query("SELECT count() AS n FROM netmon.traffic_live")[0]["n"]
-    check_eq("live rows", int(live), HOURS * ROWS * 2 + old)
+    check_eq("live rows", int(live), HOURS * ROWS * 2 + old + flat)
+    sql = "SELECT count() AS n FROM netmon.traffic_live WHERE comm = 'flat'"
+    check_eq("yesterday's rows with no host folder", int(query(sql)[0]["n"]), flat)
     iceberg = query("SELECT count() AS n FROM netmon.interfaces")[0]["n"]
     want = int((test_dir / "iceberg_rows.interfaces").read_text())
     check_eq("Iceberg interface rows, as the converter left them", int(iceberg), want)
+    flat_interfaces = flat_rows(test_dir, "interfaces", "interface = 'flat0'")
     live = query("SELECT count() AS n FROM netmon.interfaces_live")[0]["n"]
-    check_eq("live interface rows", int(live), (HOURS * ROWS * 2 + old) * 3)
+    want = (HOURS * ROWS * 2 + old) * 3 + flat_interfaces
+    check_eq("live interface rows", int(live), want)
+    sql = "SELECT count() AS n FROM netmon.interfaces_live WHERE interface = 'flat0'"
+    check_eq("yesterday's interface rows", int(query(sql)[0]["n"]), flat_interfaces)
     hosts = [r["host"] for r in query(dash["templating"]["list"][0]["query"])]
     check_eq("host variable", hosts, ["pi-a", "pi-b"])
     for panel in dash["panels"]:
-        rows = query(panel["targets"][0]["rawSql"])
+        sql = panel["targets"][0]["rawSql"]
+        rows = query(sql)
         title = panel["title"]
+        # Each read of a live view lists and reads raw files and the table.
+        reads = {
+            v: sql.count(v) for v in ("netmon.traffic_live", "netmon.interfaces_live")
+        }
+        check_eq(f"{title}: reads no live view twice", max(reads.values()) <= 1, True)
         if panel["type"] == "timeseries":
             # 0 is a time series, one line per series; 1, a table, is one line.
             check_eq(f"{title}: format", panel["targets"][0]["format"], 0)
@@ -331,6 +403,7 @@ def check(test_dir):
             check_eq(f"{title}: rows", len(rows), 4)  # 2 hosts x 2 comms
             check_eq(f"{title}: pids", {r["pids"] for r in rows}, {1})
     check_bucket_rates(dash)
+    check_top10(dash)
     check_alerts()
     check_pruned()
     check_locked_down(test_dir)
@@ -364,9 +437,10 @@ def profile_events(sql):
 def check_pruned():
     """A query's time range reaches each Iceberg table through the views, so
     a range with no rows opens none of its data files, and the live views
-    look for hours not loaded yet in the last two days only. A view that runs
-    as another user stops the range on ClickHouse 26.11 and later, which then
-    open every file of the table, so only the views of raw files may."""
+    look for hours not loaded yet in the last two days only, reading the
+    table once for both of their tests. A view that runs as another user
+    stops the range on ClickHouse 26.11 and later, which then open every
+    file of the table, so only the views of raw files may."""
     sql = "SELECT name, extract(create_table_query, 'SQL SECURITY ([A-Z]+)')"
     sql += " AS s FROM system.tables WHERE database = 'netmon'"
     got = {r["name"]: r["s"] for r in query(sql)}
@@ -379,6 +453,11 @@ def check_pruned():
     for table in ("traffic", "interfaces"):
         files = profile_events(f"SELECT max(ts) FROM netmon.{table}").get(found, 0)
         check_eq(f"{table}: data files", files > 1, True)  # old_hour's day too
+        # Days before the live views' two, which the raw rows' set skips:
+        # old_hour's, and yesterday_flat's once midnight (UTC) has passed.
+        sql = f"SELECT max(ts) FROM netmon.{table} WHERE ts < toDate(now('UTC')) - 1"
+        before = profile_events(sql).get(found, 0)
+        check_eq(f"{table}: data files before the window", before >= 1, True)
         for view in (table, f"{table}_live", f"{table}_raw"):
             sql = f"SELECT max(ts) FROM netmon.{view}"
             if view != f"{table}_raw":
@@ -391,11 +470,12 @@ def check_pruned():
                 check_eq(f"{name}: {files} files pruned", pruned, files)
                 check_eq(f"{name}: files read", events.get(found, 0), 0)
             elif view.endswith("_live"):
-                # And each of its raw rows' two subqueries old_hour's file.
-                want = f"{files} + 2 files pruned"
-                check_eq(f"{name}: {want}", pruned >= files + 2, True)
+                # And its raw rows' one set, the files before the window.
+                want = files + before
+                check_eq(f"{name}: {files} + {before} files pruned", pruned, want)
             else:
-                check_eq(f"{view}: old_hour's file pruned twice", pruned >= 2, True)
+                # Once: the two subqueries, the same, make one set.
+                check_eq(f"{view}: {before} files pruned once", pruned, before)
 
 
 def check_locked_down(test_dir):
@@ -432,7 +512,8 @@ def check_locked_down(test_dir):
     for seconds in (64, 34):
         sql = "SELECT count() AS n FROM netmon.traffic_live"
         sql += f" SETTINGS max_execution_time = {seconds}"
-        want = HOURS * ROWS * 2 + ROWS  # and old_hour's
+        flat = flat_rows(test_dir, "traffic", "comm = 'flat'")  # midnight may pass
+        want = HOURS * ROWS * 2 + ROWS + flat  # and old_hour's, yesterday's
         check_eq(f"max_execution_time {seconds}", query(sql)[0]["n"], want)
 
 
@@ -459,6 +540,89 @@ def check_high_traffic(title, sql, limit):
     check_eq(f"{title}: programs in its window", sorted(rates), ["big", "small"])
     check_eq(f"{title}: rate", round(rates["big"]), round(3_100_000_000 / 300))
     check_eq(f"{title}: fires", rates["big"] > limit >= rates["small"], True)
+
+
+def ranked_rows(series):
+    """Three hours of pi-a reports from START, as a subquery in
+    netmon.traffic_live's place. A series is (comm, uid, its bytes per
+    counter in each hour): a number, None for no report that hour, or NULL
+    for a report without the counters netmon may lack."""
+    start = int(START.timestamp())
+    rows = []
+    for comm, uid, hours in series:
+        for h, n in enumerate(hours):
+            if n is None:
+                continue
+            later = "NULL" if n is NULL else str(n)  # nfs_fetched and nfs_sent
+            rows.append(
+                f"SELECT toDateTime64({start + 600 + 3600 * h}, 6, 'UTC') AS ts,"
+                f" 'pi-a' AS host, '{comm}' AS comm, toInt64({uid}) AS uid,"
+                " 1.0 AS scale,"
+                + ", ".join(
+                    f"toInt64({0 if n is NULL else n}) AS {c}"
+                    for c in COUNTERS
+                    if c not in LATER
+                )
+                + "".join(f", CAST({later}, 'Nullable(Int64)') AS {c}" for c in LATER)
+            )
+    return "(" + " UNION ALL ".join(rows) + ")"
+
+
+LATER = ("nfs_fetched", "nfs_sent")
+NULL = object()  # ranked_rows: a report without LATER
+
+
+def check_top10(dash):
+    """Each top-10 panel draws the 10 series with the most bytes over the
+    whole range, ties at 10th broken by name, with every report each had,
+    zeros too, and none that moved nothing. Series differ from hour to
+    hour, so ranking by an hour's bytes, a peak, an average or within each
+    hour fails, and names run against the totals."""
+    shapes = [  # totals 200, 90, 87, 84, 81, 78, 75, 72, 70, 60 | 60, 59, 58, 3, 0
+        ("late", [None, None, 200]),  # the most, all in the last hour
+        ("steady_a", [30] * 3),
+        ("steady_b", [29] * 3),
+        ("steady_c", [28] * 3),
+        ("steady_d", [27] * 3),
+        ("steady_e", [26] * 3),
+        ("even", [25] * 3),
+        ("steady_f", [24] * 3),
+        ("gap", [35, 0, 35]),  # its report that moved nothing is still drawn
+        ("tie_a", [20] * 3),
+        ("tie_b", [20] * 3),
+        ("spike", [0, 0, 59]),  # a higher peak than most, but less in all
+        ("brief", [58, None, None]),  # a higher average, but less in all
+        ("a_small", [1] * 3),
+        ("zero", [0] * 3),
+    ]
+    reported = {c: {h for h, n in enumerate(v) if n is not None} for c, v in shapes}
+    few = [("b1", [3] * 3), ("b2", [2] * 3), ("b3", [1] * 3), ("zero", [0] * 3)]
+    few.append(("nulls", [NULL] * 3))  # NFS panels: nothing; the rest: zero
+    cases = {
+        "fifteen": (shapes, {c: reported[c] for c, _ in shapes[:10]}),
+        "three": (few, dict.fromkeys(("b1", "b2", "b3"), {0, 1, 2})),
+    }
+    start = START.replace(tzinfo=None)  # the panels' times are UTC
+    for panel in dash["panels"]:
+        if panel["type"] != "timeseries":
+            continue
+        title, sql = panel["title"], panel["targets"][0]["rawSql"]
+        by_uid = "toString(uid)" in sql
+        for case, (shaped, want) in cases.items():
+            order = sorted(c for c, _ in shaped)  # uids in the names' order
+            series = [(c, 100 + order.index(c), v) for c, v in shaped]
+            if by_uid:
+                want = {str(100 + order.index(c)): hours for c, hours in want.items()}
+            rows = query(sql.replace("netmon.traffic_live", ranked_rows(series)))
+            key = "toString(uid)" if by_uid else "comm"
+            got = {}
+            for r in rows:
+                at = dt.datetime.fromisoformat(r["time"])
+                hour = (at - start) // dt.timedelta(hours=1)
+                got.setdefault(r[key], set()).add(hour)
+            check_eq(f"{title}: top 10 of {case}, each with its hours", got, want)
+            times = [r["time"] for r in rows]
+            check_eq(f"{title}: {case} in time order", times, sorted(times))
 
 
 def check_bucket_rates(dash):
@@ -537,6 +701,8 @@ if __name__ == "__main__":
         convert(test_dir, HOURS - 1)  # the last hour stays raw
         old_hour(test_dir)
         spoil_converted(test_dir)
+        spoil_unlisted(test_dir)
+        yesterday_flat(test_dir)
     elif sys.argv[1] == "convert":
         convert(test_dir, HOURS)
     elif sys.argv[1] == "maintain":

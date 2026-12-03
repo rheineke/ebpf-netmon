@@ -12,6 +12,8 @@ import fcntl
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -173,6 +175,94 @@ def check_units():
         Path(to_iceberg.MARKER).parent.parent,
         Path("/var/lib"),
     )
+
+
+def check_retention():
+    """Maintenance keeps two days of snapshots by default, from the command
+    line too, and its timer runs at least that often, so no query reads the
+    metadata of more than a few days' loads."""
+    with tempfile.TemporaryDirectory() as tmp:
+        raw, warehouse = Path(tmp) / "raw", Path(tmp) / "warehouse"
+        for days in (3, 2, 1):
+            write_hour(raw, "pi-a", NOW - dt.timedelta(days=days), 2)
+        to_iceberg.convert(raw, warehouse, NOW)  # a snapshot per day, now
+        now = dt.datetime.now(dt.UTC)
+        done = to_iceberg.maintain(warehouse, now + dt.timedelta(days=1))
+        check("a day on, every snapshot is kept", done["snapshots expired"], 0)
+        done = to_iceberg.maintain(warehouse, now + dt.timedelta(days=3))
+        check("three days on, all but the current expire", done["snapshots expired"], 2)
+        check("one left", len(to_iceberg.open_table(warehouse).snapshots()), 1)
+
+        kept = []
+        maintain = to_iceberg.maintain
+
+        def spy(*args, **kwargs):
+            kept.append(kwargs["keep_days"])
+            return maintain(*args, **kwargs)
+
+        argv = ["to_iceberg.py", "--maintain", "--warehouse", str(warehouse)]
+        argv += ["--lock", f"{tmp}/lock", "--marker", f"{tmp}/run.json"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(to_iceberg, "maintain", spy),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            to_iceberg.main()
+        check(
+            "--keep-days defaults to 2 for each table",
+            kept,
+            [2] * len(to_iceberg.KINDS),
+        )
+
+    # After days with no commit (the Pi was off), the first run compacts a
+    # day whose snapshot, current until then, is older than --keep-days. A
+    # query that planned from it a moment before must still find its files.
+    with tempfile.TemporaryDirectory() as tmp:
+        raw, warehouse = Path(tmp) / "raw", Path(tmp) / "warehouse"
+        with contextlib.redirect_stdout(io.StringIO()):
+            for hours in (26, 25):  # two loads, two files in one day
+                write_hour(raw, "pi-a", NOW - dt.timedelta(hours=hours), 3)
+                to_iceberg.convert(raw, warehouse, NOW)
+        table = to_iceberg.open_table(warehouse)
+        planned = [
+            to_iceberg.local_path(t.file.file_path) for t in table.scan().plan_files()
+        ]
+        later = dt.datetime.now(dt.UTC) + dt.timedelta(days=3)
+        done = to_iceberg.maintain(warehouse, later)
+        check("days later, maintenance compacts the day", done["days compacted"], 1)
+        check(
+            "and keeps the files of the snapshot that was current",
+            [path for path in planned if not path.exists()],
+            [],
+        )
+        check("which still reads whole", table.scan().to_arrow().num_rows, 6)
+
+    timer = TOOLS.parent / "systemd" / "netmon-iceberg-maintain.timer"
+    calendar = [
+        line.removeprefix("OnCalendar=")
+        for line in timer.read_text().splitlines()
+        if line.startswith("OnCalendar=")
+    ]
+    check("the maintenance timer has one OnCalendar", len(calendar), 1)
+    if not shutil.which("systemd-analyze"):
+        print("skip: systemd-analyze not found, so the timer's period isn't checked")
+        return
+    out = subprocess.run(
+        ["systemd-analyze", "calendar", "--iterations=8", calendar[0]],
+        env=os.environ | {"TZ": "UTC"},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    # "Next elapse: Sun 2026-11-29 03:30:00 UTC", "Iteration #2: Mon ...".
+    runs = [
+        dt.datetime.strptime(line.split(": ", 1)[1].strip(), "%a %Y-%m-%d %H:%M:%S UTC")
+        for line in out.splitlines()
+        if line.strip().startswith("Next elapse:") or re.search(r"#\d+:", line)
+    ]
+    check("the timer's next eight runs", len(runs), 8)
+    gaps = {b - a for a, b in zip(runs, runs[1:], strict=False)}
+    check("a day at most between runs", max(gaps) <= dt.timedelta(days=1), True)
 
 
 def check_backlog_and_clock():
@@ -510,6 +600,7 @@ def check_crash_recovery():
 
 def main():
     check_units()
+    check_retention()
     check_backlog_and_clock()
     check_skips()
     check_interfaces()
