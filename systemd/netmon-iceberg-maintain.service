@@ -1,4 +1,4 @@
-# Compacts the Iceberg table, expires snapshots older than 28 days and
+# Compacts the Iceberg table, expires snapshots older than 2 days and
 # deletes files nothing uses. Installed with the converter by
 # scripts/install_converter.sh, and reads the same settings.
 [Unit]
