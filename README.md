@@ -52,9 +52,10 @@ the clock is synchronized.
   `nfs_initiate_write` and `nfs_writeback_done` for writes (see NFS
   traffic below).
 
-It reads only the tracepoints' records and the functions' return values,
-never kernel structs. So it needs no CO-RE and no kernel BTF, which Raspberry
-Pi kernels don't ship. At startup it checks the tracepoints' record layout
+It reads the tracepoints' records and the functions' return values, and of
+kernel structs only a socket's remote port (see NFS traffic), at the offset
+the kernel's BTF gives, or without BTF a fixed one. So it needs no CO-RE and
+no kernel BTF, which Raspberry Pi kernels don't ship. At startup it checks the tracepoints' record layout
 against tracefs. Without the tracepoints, or with another layout, it exits
 saying why rather than run without TCP and UDP. In a container it mounts
 tracefs itself, which needs `--privileged`.
