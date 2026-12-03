@@ -5,9 +5,10 @@
 
 Reads each RAW/.../YYYY-MM-DD/HH.jsonl from the last --days days whose UTC
 hour has ended, and loads it into netmon.traffic in WAREHOUSE, as Parquet
-partitioned by day; and each HH.interfaces.jsonl, the interfaces' counters,
-into netmon.interfaces. RAW may hold several hosts' files, e.g.
-RAW/HOST/.... The raw files are left as they are.
+partitioned by day; each HH.interfaces.jsonl, the interfaces' counters,
+into netmon.interfaces; and each HH.router.jsonl, a router's port counters
+(tools/router_poll.py), into netmon.router. RAW may hold several hosts'
+files, e.g. RAW/HOST/.... The raw files are left as they are.
 
 A file is loaded again when it has more rows than the table holds for its
 host and hour, so an hour copied before it was complete (a NAS that was
@@ -132,6 +133,32 @@ IFACE_ARROW_SCHEMA = pa.schema(
         *(pa.field(name, pa.int64(), nullable=False) for name in IFACE_COUNTERS),
     ]
 )
+# What each router port moved between reads (tools/router_poll.py), as the
+# router counts it: rx is what the device on the port sent. device is the
+# name given to the port, if any.
+ROUTER_SCHEMA = Schema(
+    NestedField(1, "ts", TimestamptzType(), required=True),
+    NestedField(2, "host", StringType(), required=True),
+    NestedField(3, "interval_s", IntegerType(), required=True),
+    NestedField(4, "router", StringType(), required=True),
+    NestedField(5, "port", StringType(), required=True),
+    NestedField(6, "device", StringType(), required=False),
+    *(
+        NestedField(7 + i, name, LongType(), required=True)
+        for i, name in enumerate(IFACE_COUNTERS)
+    ),
+)
+ROUTER_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("host", pa.string(), nullable=False),
+        pa.field("interval_s", pa.int32(), nullable=False),
+        pa.field("router", pa.string(), nullable=False),
+        pa.field("port", pa.string(), nullable=False),
+        pa.field("device", pa.string(), nullable=True),
+        *(pa.field(name, pa.int64(), nullable=False) for name in IFACE_COUNTERS),
+    ]
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,7 +187,14 @@ TRAFFIC = Kind(
 INTERFACES = Kind(
     "netmon.interfaces", ".interfaces.jsonl", IFACE_SCHEMA, IFACE_ARROW_SCHEMA, {}
 )
-KINDS = (TRAFFIC, INTERFACES)
+ROUTER = Kind(
+    "netmon.router",
+    ".router.jsonl",
+    ROUTER_SCHEMA,
+    ROUTER_ARROW_SCHEMA,
+    {"device": None},
+)
+KINDS = (TRAFFIC, INTERFACES, ROUTER)
 
 
 # The services own these directories (RuntimeDirectory and StateDirectory).
@@ -718,7 +752,8 @@ def main():
 
 def marker_for(marker, kind):
     """Each table's run marker: --marker for netmon.traffic, as before there
-    were others, and NAME-interfaces.json beside it for netmon.interfaces."""
+    were others, and NAME-TABLE.json beside it for the others, such as
+    NAME-interfaces.json for netmon.interfaces."""
     if kind is TRAFFIC:
         return marker
     path = Path(marker)

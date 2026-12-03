@@ -186,6 +186,15 @@ jobs:
             .venv/bin/python tests/grafana_test.py
       - name: Sync
         run: tests/sync_test.sh
+      # The router poller against a made-up router, then a real snmpd through
+      # a dummy interface, then its installers as a Pi runs them, with the
+      # runner's own snmpd as the router. After Sync, which made netmon.
+      - name: Router poller
+        run: |
+          sudo apt-get install -y -qq snmpd snmp python3-click
+          uv run --locked tests/router_poll_test.py
+          sudo .venv/bin/python tests/router_poll_test.py snmpd
+          tests/router_install_test.sh
       - name: clang-tidy
         run: docker build --target lint .
       # --pid=host: netmon reports host pids, and the tests look for their own.

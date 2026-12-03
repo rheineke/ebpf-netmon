@@ -1,0 +1,353 @@
+"""Records a router's per-port traffic counters, read over SNMP, as raw
+hourly JSON-lines files beside netmon's.
+
+  python3 tools/router_poll.py --router ADDRESS [--ports eth1=pi-a,...]
+
+Every --interval seconds, on multiples of it, it reads IF-MIB's 64-bit
+counters (ifXTable) of the router's interfaces that are up and whose names
+match --interfaces. It writes what each moved since the last read to
+OUT/YYYY-MM-DD/HH.router.jsonl (UTC), a line per interface that moved
+anything, as netmon writes its interfaces'. The counts are the router's: rx
+is what the router received on the port, which is what the device on it
+sent. --ports names the device on each port, which its rows carry as device
+(null for ports it doesn't name), so a host's traffic can be checked against
+its port, and traffic from devices without netmon seen.
+
+Packets are unicast, multicast and broadcast together. An interface's first
+read only sets where it counts from, and a counter below its last value
+restarted, with the router, so it counts from zero. The interfaces are
+looked up again every few minutes, so a port plugged in later appears, and
+at once if an index names another interface.
+
+SNMP goes through net-snmp's snmpwalk and snmpget, which take the version,
+user and passwords from snmp.conf in $SNMPCONFPATH
+(scripts/configure_router_snmp.sh), so no secret is on a command line.
+"""
+
+import ctypes
+import dataclasses
+import datetime as dt
+import json
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import click
+
+SYS_NAME = "1.3.6.1.2.1.1.5.0"
+IF_OPER_STATUS = "1.3.6.1.2.1.2.2.1.8"  # 1 is up
+IFX = "1.3.6.1.2.1.31.1.1.1"  # ifXTable's columns: .1 is ifName
+# Octets, then unicast, multicast and broadcast packets, in and out.
+IN, OUT = (6, 7, 8, 9), (10, 11, 12, 13)
+CHUNK = 4  # interfaces per GET: 36 values, about 1.5 kB of reply
+REDISCOVER_S = 300
+TIME_ERROR = 5  # adjtimex(): the clock isn't synchronized
+SUFFIX = ".router.jsonl"
+
+
+class SnmpError(Exception):
+    """snmpget or snmpwalk failed, as when the router doesn't answer."""
+
+
+class Renumbered(SnmpError):
+    """An interface index now names another interface."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Counters:
+    rx_bytes: int
+    rx_packets: int
+    tx_bytes: int
+    tx_packets: int
+
+
+def parse(text):
+    """snmpget/snmpwalk -On -Oq output -> {oid: value}, OIDs without the
+    leading dot and strings without their quotes."""
+    values = {}
+    for line in text.splitlines():
+        oid, _, value = line.strip().partition(" ")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        values[oid.removeprefix(".")] = value
+    return values
+
+
+def snmp(command, router, oids):
+    """Runs snmpget or snmpwalk on router; returns parse()'s {oid: value}."""
+    # -Oe: enumerations as numbers, whichever MIBs are loaded.
+    args = [command, "-On", "-Oq", "-Oe", "-t", "2", "-r", "1", router, *oids]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        raise SnmpError(f"{command} took over {e.timeout} s") from e
+    if out.returncode:
+        raise SnmpError(out.stderr.strip() or f"{command} exited {out.returncode}")
+    return parse(out.stdout)
+
+
+def index_of(oid, column):
+    """The interface index of oid in column, or None."""
+    prefix, _, index = oid.rpartition(".")
+    return int(index) if prefix == column and index.isdigit() else None
+
+
+def number(value):
+    """A counter's value, or None for anything else (No Such Instance)."""
+    return int(value) if value.isdigit() else None
+
+
+def discover(router, pattern, run=snmp):
+    """The router's name and its interfaces to read, {index: name}: those up
+    whose names match pattern."""
+    names = {}
+    for oid, name in run("snmpwalk", router, [f"{IFX}.1"]).items():
+        if (index := index_of(oid, f"{IFX}.1")) is not None:
+            names[index] = name
+    up = run("snmpwalk", router, [IF_OPER_STATUS])
+    ports = {
+        index: name
+        for index, name in names.items()
+        if pattern.search(name) and up.get(f"{IF_OPER_STATUS}.{index}") == "1"
+    }
+    return run("snmpget", router, [SYS_NAME]).get(SYS_NAME) or router, ports
+
+
+def read(router, ports, run=snmp):
+    """{name: Counters} of ports, {index: name}, CHUNK interfaces a GET.
+    Leaves out an interface whose octets the router didn't give. Raises
+    Renumbered if an index names another interface than it did."""
+    counters = {}
+    items = sorted(ports.items())
+    for i in range(0, len(items), CHUNK):
+        chunk = items[i : i + CHUNK]
+        columns = (1, *IN, *OUT)
+        oids = [f"{IFX}.{c}.{index}" for index, _ in chunk for c in columns]
+        values = run("snmpget", router, oids)
+        for index, name in chunk:
+            got = values.get(f"{IFX}.1.{index}")
+            if got != name:
+                raise Renumbered(f"interface {index} is {got!r} now, not {name!r}")
+            # A missing packet count (No Such Instance) is none.
+            count = {
+                c: number(values.get(f"{IFX}.{c}.{index}", "")) for c in (*IN, *OUT)
+            }
+            if count[IN[0]] is None or count[OUT[0]] is None:
+                continue
+            counters[name] = Counters(
+                count[IN[0]],
+                sum(count[c] or 0 for c in IN[1:]),
+                count[OUT[0]],
+                sum(count[c] or 0 for c in OUT[1:]),
+            )
+    return counters
+
+
+def deltas(cur, prev):
+    """What each interface moved since prev, {name: Counters}, leaving out
+    those prev lacks (a first read) and those that moved nothing. A counter
+    below its last value restarted from zero."""
+    moved = {}
+    for name, now in cur.items():
+        if (before := prev.get(name)) is None:
+            continue
+        diff = Counters(
+            *(
+                n if n < b else n - b
+                for n, b in zip(
+                    dataclasses.astuple(now), dataclasses.astuple(before), strict=True
+                )
+            )
+        )
+        if any(dataclasses.astuple(diff)):
+            moved[name] = diff
+    return moved
+
+
+def raw_path(out, ts):
+    """OUT/YYYY-MM-DD/HH.router.jsonl for a row at ts (UTC)."""
+    t = dt.datetime.fromtimestamp(ts, dt.UTC)
+    return Path(out) / f"{t:%Y-%m-%d}" / f"{t:%H}{SUFFIX}"
+
+
+def row_json(ts, host, interval_s, router, port, device, counters):
+    row = {"ts": ts, "host": host, "interval_s": interval_s, "router": router}
+    row |= {"port": port, "device": device} | dataclasses.asdict(counters)
+    return json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def parse_ports(text):
+    """'eth1=pi-a,eth2=pi-b' -> {'eth1': 'pi-a', 'eth2': 'pi-b'}."""
+    ports = {}
+    for item in filter(None, (part.strip() for part in text.split(","))):
+        port, sep, device = (s.strip() for s in item.partition("="))
+        if not sep or not port or not device:
+            raise ValueError(f"{item!r} isn't PORT=DEVICE")
+        if port in ports:
+            raise ValueError(f"{port} named twice")
+        ports[port] = device
+    return ports
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+class Poller:
+    """Reads the router and writes what moved; run, now and monotonic are
+    for tests."""
+
+    def __init__(
+        self,
+        router,
+        pattern,
+        devices,
+        host,
+        out,
+        run=snmp,
+        now=time.time,
+        monotonic=time.monotonic,
+    ):
+        self.router, self.pattern, self.devices = router, pattern, devices
+        self.host, self.out, self.run = host, Path(out), run
+        self.now, self.monotonic = now, monotonic
+        self.name, self.ports, self.found = router, {}, None
+        self.prev, self.last = {}, None  # the last read, and when
+
+    def poll(self):
+        """Reads once; returns the rows written. Raises SnmpError, keeping
+        the last read, so the next one counts from it."""
+        t = self.monotonic()
+        if self.found is None or t - self.found >= REDISCOVER_S:
+            name, ports = discover(self.router, self.pattern, self.run)
+            if (name, ports) != (self.name, self.ports):
+                listed = ", ".join(
+                    f"{p} ({self.devices[p]})" if p in self.devices else p
+                    for p in sorted(ports.values())
+                )
+                log(f"reading {name} at {self.router}: {listed or 'no interfaces'}")
+            self.name, self.ports, self.found = name, ports, t
+        try:
+            cur = read(self.router, self.ports, self.run)
+        except Renumbered as e:
+            log(f"{e}; looking the interfaces up again")
+            self.found, self.prev = None, {}
+            return 0
+        ts = int(self.now())
+        interval = max(1, round(t - self.last)) if self.last is not None else 0
+        moved = deltas(cur, self.prev)
+        self.prev, self.last = cur, t
+        if not moved:
+            return 0
+        lines = [
+            row_json(
+                ts, self.host, interval, self.name, port, self.devices.get(port), c
+            )
+            for port, c in sorted(moved.items())
+        ]
+        path = raw_path(self.out, ts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write("".join(lines))  # whole lines at once
+        return len(lines)
+
+
+def clock_synced():
+    """Whether NTP has set the clock, as adjtimex() tells; True if it can't
+    tell."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        timex = ctypes.create_string_buffer(512)  # a struct timex; modes 0 reads
+        return libc.adjtimex(timex) != TIME_ERROR
+    except (OSError, AttributeError):
+        return True
+
+
+def wait_for_clock(limit, synced=clock_synced, sleep=time.sleep):
+    """Waits up to limit seconds for NTP to set the clock: a Pi has no clock
+    battery, so it boots with the last shutdown's time. Returns whether it
+    did."""
+    waited = 0
+    while not synced():
+        if waited >= limit:
+            log(f"the clock isn't synchronized after {limit} s; reading anyway")
+            return False
+        if waited == 0:
+            log("waiting for NTP to set the clock")
+        sleep(5)
+        waited += 5
+    return True
+
+
+@click.command(help=__doc__.split("\n\n")[0])
+@click.option(
+    "--router",
+    required=True,
+    help="the router's address, as net-snmp takes it: 192.168.1.1, udp:HOST:PORT",
+)
+@click.option(
+    "--out",
+    default="/var/lib/netmon-router/raw",
+    show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="where the hourly files go",
+)
+@click.option("--ports", default="", help="the device on each port: eth1=pi-a,eth2=nas")
+@click.option(
+    "--interfaces",
+    default=r"^(eth|wlan)\d+$",
+    show_default=True,
+    help="a regular expression for the interface names to read",
+)
+@click.option("--interval", default=10, show_default=True, type=click.IntRange(1, 3600))
+@click.option(
+    "--host",
+    default=socket.gethostname(),
+    show_default="this machine's name",
+    help="the host the rows name, as netmon's do",
+)
+@click.option(
+    "--polls",
+    default=0,
+    type=click.IntRange(0),
+    help="stop after this many reads (default: never)",
+)
+@click.option(
+    "--wait-clock",
+    default=300,
+    show_default=True,
+    type=click.IntRange(0),
+    help="seconds to wait for NTP to set the clock",
+)
+def main(router, out, ports, interfaces, interval, host, polls, wait_clock):
+    try:
+        devices = parse_ports(ports)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--ports") from e
+    try:
+        pattern = re.compile(interfaces)
+    except re.error as e:
+        raise click.BadParameter(str(e), param_hint="--interfaces") from e
+    poller = Poller(router, pattern, devices, host, out, run=snmp)
+    wait_for_clock(wait_clock)
+    done, failing = 0, None
+    while not polls or done < polls:
+        time.sleep(interval - time.time() % interval)
+        try:
+            poller.poll()
+            if failing:
+                log(f"reading {router} works again")
+            failing = None
+        except SnmpError as e:
+            if str(e) != failing:  # once, not every read
+                log(f"reading {router} failed: {e}")
+            failing = str(e)
+        done += 1
+
+
+if __name__ == "__main__":
+    main()

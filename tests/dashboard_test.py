@@ -8,7 +8,8 @@
   uv run tests/dashboard_test.py stray DIR     # REST catalog only; again
 
 load writes four hours of known traffic from two hosts, ending in the
-last finished hour, with their interfaces' counters, to DIR/raw, and
+last finished hour, with their interfaces' counters and pi-a's reads of
+the router they are plugged into, to DIR/raw, and
 converts the first three into DIR/warehouse. It adds pi-a's first hour
 again, ten days earlier, in Iceberg only, and then spoils one of the
 converted raw files, as a host's and in RAW/DAY, and the unconverted
@@ -63,9 +64,21 @@ INTERFACES = {
 for counts in INTERFACES.values():
     counts.append(("veth1a2b3c", 10_000, 9, 10_000, 9))
 COVERAGE = {"pi-a": 1.0, "pi-b": 0.5}
+# Each read of the router pi-a polls (tools/router_poll.py): (port, device,
+# rx_bytes, rx_packets, tx_bytes, tx_packets), as the router counts them.
+# Less 70 bytes a packet (headers and checksum), it sends pi-a the 12 bytes
+# its processes received and receives the 8 they sent, so COVERAGE holds
+# here too, and pi-b's twice that. The NAS and the Wi-Fi run no netmon.
+ROUTER = [
+    ("eth1", "pi-a", 70 * 2 + 8, 2, 70 * 3 + 12, 3),
+    ("eth2", "pi-b", 70 * 2 + 16, 2, 70 * 3 + 24, 3),
+    ("eth4", "nas", 5_000, 5, 7_000, 7),
+    ("wlan100", None, 300, 3, 400, 4),
+]
 OLD_DAYS = 10  # old_hour's offset: outside the live views' last two days
 FLAT_ROWS = 2  # yesterday_flat's, per table
 START = None  # the first hour; load picks it, the others read it from DIR
+SUFFIXES = (".jsonl", ".interfaces.jsonl", ".router.jsonl")  # raw files' kinds
 CATALOG = os.environ.get("NETMON_TEST_CATALOG")
 
 
@@ -154,6 +167,8 @@ def load(test_dir):
                         row |= {"interval_s": 10, "interface": name}
                         row |= dict(zip(IFACE_COUNTERS, counts, strict=True))
                         f.write(json.dumps(row) + "\n")
+            if host == "pi-a":
+                write_router(path.with_name(f"{hour:%H}.router.jsonl"), hour, host)
     old_table(test_dir, start)
     # Copies of pi-a's last hour, still only in raw files: a backup, which
     # must count once, and folders to skip, each with a row of its own: as
@@ -172,6 +187,17 @@ def load(test_dir):
     odd = path.parent / "notes.jsonl"
     row = json.loads(path.read_text().splitlines()[0]) | {"pid": 998}
     odd.write_text(json.dumps(row) + "\n")
+
+
+def write_router(path, hour, host, reads=ROWS, ports=ROUTER):
+    with open(path, "w") as f:
+        for i in range(reads):
+            for port, device, *counts in ports:
+                row = {"ts": int(hour.timestamp()) + 600 * i, "host": host}
+                row |= {"interval_s": 10, "router": "router-a", "port": port}
+                row |= {"device": device}
+                row |= dict(zip(IFACE_COUNTERS, counts, strict=True))
+                f.write(json.dumps(row) + "\n")
 
 
 def old_hour(test_dir):
@@ -198,7 +224,7 @@ def spoil_converted(test_dir):
     the same hour in RAW/DAY, with no host folder. The live views must skip
     those files without opening them: over 100 bad lines would fail their
     queries. (The converter skips a file with no row, as it has no host.)"""
-    for name in (f"{START:%H}.jsonl", f"{START:%H}.interfaces.jsonl"):
+    for name in (f"{START:%H}{suffix}" for suffix in SUFFIXES):
         path = test_dir / "raw" / "pi-a" / f"{START:%Y-%m-%d}" / name
         with open(path, "a") as f:
             f.write("not json\n" * 200)
@@ -215,15 +241,15 @@ def spoil_unlisted(test_dir):
     hour = START + dt.timedelta(hours=HOURS - 1)
     day = test_dir / "raw" / "archive" / "pi-a" / f"{hour:%Y-%m-%d}"
     day.mkdir(parents=True, exist_ok=True)
-    for name in (f"{hour:%H}.jsonl", f"{hour:%H}.interfaces.jsonl"):
+    for name in (f"{hour:%H}{suffix}" for suffix in SUFFIXES):
         (day / name).write_text("not json\n" * 200)
 
 
 def yesterday_flat(test_dir):
     """Writes an hour of pi-a's from yesterday (UTC), at noon, in RAW/DAY,
     as a Pi's own RAW has it, with no host folder: the live views list
-    yesterday's folders as well as today's, in both layouts. Its process and
-    interface are called flat, to count them."""
+    yesterday's folders as well as today's, in both layouts. Its process,
+    interface and router port are called flat, to count them."""
     noon = dt.datetime.now(dt.UTC).replace(hour=12, minute=0, second=0, microsecond=0)
     noon -= dt.timedelta(days=1)
     day = test_dir / "raw" / f"{noon:%Y-%m-%d}"
@@ -239,6 +265,8 @@ def yesterday_flat(test_dir):
         for t in ts:
             row = {"ts": t} | common | {"interface": "flat0"}
             f.write(json.dumps(row | dict.fromkeys(IFACE_COUNTERS, 1)) + "\n")
+    flat = [("flat0", None, 1, 1, 1, 1)]
+    write_router(day / f"{noon:%H}.router.jsonl", noon, "pi-a", FLAT_ROWS, flat)
 
 
 def flat_rows(test_dir, table, where):
@@ -326,7 +354,8 @@ def check(test_dir):
         sql = "SELECT name, engine FROM system.tables"
         sql += " WHERE database = 'netmon_lake'"
         got = {r["name"]: r["engine"] for r in query(sql)}
-        want = dict.fromkeys(("netmon.traffic", "netmon.interfaces"), "IcebergLocal")
+        tables = ("netmon.traffic", "netmon.interfaces", "netmon.router")
+        want = dict.fromkeys(tables, "IcebergLocal")
         check_eq("read as IcebergLocal tables", got, want)
     # The live view would hide a stale table, so check it by itself too.
     want = int((test_dir / "iceberg_rows.traffic").read_text())
@@ -345,6 +374,23 @@ def check(test_dir):
     check_eq("live interface rows", int(live), want)
     sql = "SELECT count() AS n FROM netmon.interfaces_live WHERE interface = 'flat0'"
     check_eq("yesterday's interface rows", int(query(sql)[0]["n"]), flat_interfaces)
+    iceberg = query("SELECT count() AS n FROM netmon.router")[0]["n"]
+    want = int((test_dir / "iceberg_rows.router").read_text())
+    check_eq("Iceberg router rows, as the converter left them", int(iceberg), want)
+    flat_router = flat_rows(test_dir, "router", "port = 'flat0'")
+    live = query("SELECT count() AS n FROM netmon.router_live")[0]["n"]
+    want = (HOURS + 1) * ROWS * len(ROUTER) + flat_router  # and old_hour's
+    check_eq("live router rows", int(live), want)
+    sql = "SELECT count() AS n, countIf(device IS NULL) AS nulls"
+    sql += " FROM netmon.router_live WHERE port = 'wlan100'"
+    got = query(sql)[0]
+    check_eq(
+        "router rows without a device",
+        [got["n"], got["nulls"]],
+        [(HOURS + 1) * ROWS] * 2,
+    )
+    sql = "SELECT count() AS n FROM netmon.router_live WHERE port = 'flat0'"
+    check_eq("yesterday's router rows", int(query(sql)[0]["n"]), flat_router)
     hosts = [r["host"] for r in query(dash["templating"]["list"][0]["query"])]
     check_eq("host variable", hosts, ["pi-a", "pi-b"])
     for panel in dash["panels"]:
@@ -352,15 +398,26 @@ def check(test_dir):
         rows = query(sql)
         title = panel["title"]
         # Each read of a live view lists and reads raw files and the table.
-        reads = {
-            v: sql.count(v) for v in ("netmon.traffic_live", "netmon.interfaces_live")
-        }
+        live = ("netmon.traffic_live", "netmon.interfaces_live", "netmon.router_live")
+        reads = {v: sql.count(v) for v in live}
         check_eq(f"{title}: reads no live view twice", max(reads.values()) <= 1, True)
         if panel["type"] == "timeseries":
             # 0 is a time series, one line per series; 1, a table, is one line.
             check_eq(f"{title}: format", panel["targets"][0]["format"], 0)
             # bytes_per_s over hour buckets, times 3600, is the bytes in range.
             total = sum(r["bytes_per_s"] for r in rows) * 3600
+            if title == "Router ports":
+                # Every port, both ways, named by device, or router and port.
+                names = {
+                    f"{device or 'router-a ' + port} {way}"
+                    for port, device, *_ in ROUTER
+                    for way in ("sent", "received")
+                }
+                check_eq(f"{title}: series", {r["port"] for r in rows}, names)
+                moved = sum(c[2] + c[4] for c in ROUTER) * HOURS * ROWS
+                check_eq(f"{title}: bytes", round(total), moved)
+                check_eq(f"{title}: buckets", len({r["time"] for r in rows}), HOURS)
+                continue
             want = (
                 {
                     "Network by process (top 10)": 10,
@@ -445,12 +502,12 @@ def check_pruned():
     sql += " AS s FROM system.tables WHERE database = 'netmon'"
     got = {r["name"]: r["s"] for r in query(sql)}
     want = {}
-    for table in ("traffic", "interfaces"):
+    for table in ("traffic", "interfaces", "router"):
         want |= {table: "INVOKER", f"{table}_live": "INVOKER"}
         want[f"{table}_raw"] = "DEFINER"
     check_eq("views' SQL SECURITY", got, want)
     found = "IcebergMetadataReturnedObjectInfos"  # data files to read
-    for table in ("traffic", "interfaces"):
+    for table in ("traffic", "interfaces", "router"):
         files = profile_events(f"SELECT max(ts) FROM netmon.{table}").get(found, 0)
         check_eq(f"{table}: data files", files > 1, True)  # old_hour's day too
         # Days before the live views' two, which the raw rows' set skips:
@@ -491,6 +548,7 @@ def check_locked_down(test_dir):
         (f"SELECT count() FROM icebergLocal('{warehouse}')", denied),
         ("DROP VIEW netmon.traffic_live", denied),
         ("DROP VIEW netmon.interfaces_live", denied),
+        ("DROP VIEW netmon.router_live", denied),
         ("DROP VIEW netmon.traffic_raw", denied),
         ("DROP TABLE netmon_lake.`netmon.traffic`", denied),
         ("SELECT 1 SETTINGS max_memory_usage = 0", limited),
@@ -604,9 +662,9 @@ def check_top10(dash):
     }
     start = START.replace(tzinfo=None)  # the panels' times are UTC
     for panel in dash["panels"]:
-        if panel["type"] != "timeseries":
-            continue
         title, sql = panel["title"], panel["targets"][0]["rawSql"]
+        if panel["type"] != "timeseries" or "netmon.traffic_live" not in sql:
+            continue  # the router's has no top 10
         by_uid = "toString(uid)" in sql
         for case, (shaped, want) in cases.items():
             order = sorted(c for c, _ in shaped)  # uids in the names' order
@@ -636,16 +694,29 @@ def check_bucket_rates(dash):
         + ", ".join(f"toInt64(1000) AS {c}" for c in COUNTERS)
         + " FROM (SELECT arrayJoin(range(360)) AS i)"
     )
+    router = (  # the same, from a router's port
+        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
+        " 'r' AS router, 'eth1' AS port, CAST('pi-a', 'Nullable(String)') AS device,"
+        " toInt64(1000) AS rx_bytes, toInt64(1000) AS tx_bytes"
+        " FROM (SELECT arrayJoin(range(360)) AS i)"
+    )
     for panel in dash["panels"]:
         if panel["type"] != "timeseries":
             continue
         sql = panel["targets"][0]["rawSql"].replace(
             "netmon.traffic_live", f"({steady})"
         )
+        sql = sql.replace("netmon.router_live", f"({router})")
         title = panel["title"]
         seen = set()
         for interval in (10, 15, 20, 60):
-            rates = [r["bytes_per_s"] for r in query(sql, interval)][1:-1]  # whole
+            series = {}  # by label: the router's has sent and received
+            for r in query(sql, interval):
+                label = tuple(
+                    v for k, v in r.items() if k not in ("time", "bytes_per_s")
+                )
+                series.setdefault(label, []).append(r["bytes_per_s"])
+            rates = [rate for v in series.values() for rate in v[1:-1]]  # whole
             check_eq(f"{title}: flat at {interval} s buckets", len(set(rates)), 1)
             seen |= set(rates)
         check_eq(f"{title}: the same rate at every width", len(seen), 1)
