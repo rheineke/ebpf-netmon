@@ -262,6 +262,19 @@ if netmon saw its swap file written.
 (the Raspberry Pi's kernel, and CI's 7.0); without them netmon doesn't count
 `NFS_SENT`, and leaves `nfs_sent` out of its files, so it is null.
 
+So NFS's bytes would count twice: as the kernel threads' TCP, and as the
+`nfs_fetched` and `nfs_sent` of the processes that asked for them. Files
+also carry `nfs_tcp_tx` and `nfs_tcp_rx`, the TCP traffic to port 2049, an
+NFS server's, of each row: part of `tcp_tx` and `tcp_rx`, counted again
+apart, as HRT leaves port 2049 out of their TCP. The dashboard's network
+panels take it out and add `nfs_fetched` and `nfs_sent` instead, so each
+byte counts once, for the process that asked for it. To find the port,
+netmon reads the socket's `skc_dport` at the offset the kernel's BTF gives,
+or without BTF (a Raspberry Pi), byte 12 of `struct sock_common`, where it
+has been since 2010. Traffic to an NFS server on another port isn't told
+apart. Rows from a netmon before these counters have them null, and the
+panels count those rows' NFS traffic where it was moved, as before.
+
 To check it on a machine with an NFS mount (the directory is optional and
 must be writable):
 
@@ -284,7 +297,7 @@ that wide holds whole reports. The dashboard's rate panels assume the
 service's `-i 10`:
 
 ```json
-{"ts":1792666260,"host":"raspberrypi","interval_s":10,"pid":4309,"uid":0,"comm":"nfsd","tcp_tx":84,"tcp_rx":120,"udp_tx":0,"udp_rx":0,"nfs_read":0,"nfs_write":0,"nfs_fetched":0,"nfs_sent":0,"scale":1}
+{"ts":1792666260,"host":"raspberrypi","interval_s":10,"pid":4309,"uid":0,"comm":"nfsd","tcp_tx":84,"tcp_rx":120,"udp_tx":0,"udp_rx":0,"nfs_read":0,"nfs_write":0,"nfs_fetched":0,"nfs_sent":0,"nfs_tcp_tx":0,"nfs_tcp_rx":0,"scale":1}
 ```
 
 Each report also appends what every network interface moved in its
@@ -514,7 +527,7 @@ scripts/install_grafana.sh
 ```
 
 Install the converter first: ClickHouse's views need its tables, and an
-upgrade that adds a table or a column (`nfs_fetched`, `nfs_sent`) needs its
+upgrade that adds a table or a column (`nfs_tcp_tx`, `nfs_tcp_rx`) needs its
 next run (`install_converter.sh` runs it at once), then
 `install_clickhouse.sh` again. Rows from a netmon without a counter are
 null there. Upgrade the converter before netmon on any Pi that
@@ -559,7 +572,12 @@ don't give untrusted users a shell here.
 
 Grafana serves the `netmon traffic` dashboard on port 3000, from
 `netmon.traffic_live`, `netmon.interfaces_live` and `netmon.router_live`,
-refreshing every 30 seconds. The first login is admin/admin.
+refreshing every 30 seconds. The first login is admin/admin. Its network
+panels (by process, sent, received, by user id, and the top processes'
+sent and received) count each byte once: the NFS client's own TCP traffic,
+mostly kernel threads', counts for the processes that asked for it, as
+`nfs_fetched` and `nfs_sent` (see NFS traffic). The heatmaps count every
+TCP byte where it was moved, as the interfaces and the router's ports do.
 
 ### How much netmon accounts for
 

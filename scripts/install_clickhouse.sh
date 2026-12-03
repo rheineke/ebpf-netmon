@@ -137,7 +137,7 @@ if ! clickhouse-client -q "SELECT 1 FROM netmon_lake.\`netmon.router\` LIMIT 0" 
   echo "there is no netmon.router table yet: run scripts/install_converter.sh first" >&2
   exit 1
 fi
-for column in nfs_fetched nfs_sent; do
+for column in nfs_fetched nfs_sent nfs_tcp_tx nfs_tcp_rx; do
   if ! clickhouse-client -q \
     "SELECT $column FROM netmon_lake.\`netmon.traffic\` LIMIT 0" >/dev/null 2>&1; then
     echo "netmon.traffic has no $column yet: run scripts/install_converter.sh first" >&2

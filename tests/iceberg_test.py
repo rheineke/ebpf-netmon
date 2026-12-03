@@ -33,7 +33,7 @@ DAY = 86400
 NOW = dt.datetime(2026, 10, 22, 12, 30, tzinfo=dt.UTC)
 
 
-def write_hour(raw, host, start, rows, extra="", fetched=None, sent=None):
+def write_hour(raw, host, start, rows, extra="", fetched=None, sent=None, nfs_tcp=None):
     path = raw / host / start.strftime("%Y-%m-%d") / start.strftime("%H.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
@@ -58,6 +58,8 @@ def write_hour(raw, host, start, rows, extra="", fetched=None, sent=None):
                 row["nfs_fetched"] = fetched
             if sent is not None:  # and this since nfs_sent
                 row["nfs_sent"] = sent
+            if nfs_tcp is not None:  # and these since nfs_tcp_tx and nfs_tcp_rx
+                row["nfs_tcp_tx"], row["nfs_tcp_rx"] = nfs_tcp
             f.write(json.dumps(row) + "\n")
         f.write(extra)
 
@@ -590,7 +592,8 @@ def check_router():
 
 
 def check_new_column():
-    """A table made before nfs_fetched and nfs_sent gets the columns at the
+    """A table made before nfs_fetched, nfs_sent, nfs_tcp_tx and nfs_tcp_rx
+    gets the columns at the
     next run, load or maintenance, as optional ones with the schema's ids, null
     for rows that lack them, but not with the clock behind."""
     later = set(to_iceberg.LATER_COUNTERS)
@@ -644,11 +647,24 @@ def check_new_column():
         check(
             "  with the schema's ids, optional",
             [(f.name, f.field_id, f.required) for f in fields],
-            [("nfs_fetched", 14, False), ("nfs_sent", 15, False)],
+            [
+                ("nfs_fetched", 14, False),
+                ("nfs_sent", 15, False),
+                ("nfs_tcp_tx", 16, False),
+                ("nfs_tcp_rx", 17, False),
+            ],
         )
         check("  and compacts the old files", len(table.inspect.files()), 1)
 
-        write_hour(raw, "pi-a", NOW.replace(hour=10, minute=0), 3, fetched=7, sent=8)
+        write_hour(
+            raw,
+            "pi-a",
+            NOW.replace(hour=10, minute=0),
+            3,
+            fetched=7,
+            sent=8,
+            nfs_tcp=(1, 2),
+        )
         write_hour(raw, "pi-b", NOW.replace(hour=10, minute=0), 4)  # an older netmon
         added = to_iceberg.convert(raw, warehouse, NOW, catalog_uri=uri)
         check("rows added to the evolved table", added, 7)
@@ -667,6 +683,17 @@ def check_new_column():
             "nfs_sent: null when not measured",
             got["nfs_sent"].to_pylist(),
             [None] * 4 + [8] * 3 + [None] * 4,
+        )
+        check(
+            "nfs_tcp_tx and nfs_tcp_rx: null when not measured",
+            list(
+                zip(
+                    got["nfs_tcp_tx"].to_pylist(),
+                    got["nfs_tcp_rx"].to_pylist(),
+                    strict=True,
+                )
+            ),
+            [(None, None)] * 4 + [(1, 2)] * 3 + [(None, None)] * 4,
         )
         table = to_iceberg.open_table(warehouse, uri)
         check(

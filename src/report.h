@@ -19,11 +19,14 @@ struct Row {
 	std::string comm;
 	std::array<unsigned long long, NETMON_NR_COUNTERS> delta;
 	double scale = 1.0;  // estimate = delta * scale, after sampling
+	// Every counter but NFS_TCP_TX and NFS_TCP_RX, which TCP_TX and TCP_RX
+	// hold already.
 	unsigned long long total() const
 	{
 		unsigned long long sum = 0;
-		for (auto b : delta)
-			sum += b;
+		for (int i = 0; i < NETMON_NR_COUNTERS; ++i)
+			if (i != NETMON_NFS_TCP_TX && i != NETMON_NFS_TCP_RX)
+				sum += delta[i];
 		return sum;
 	}
 };
@@ -149,6 +152,10 @@ inline std::string json_row(std::time_t ts, const std::string &host,
 	if (sent)
 		line += "\"nfs_sent\":" +
 			std::to_string(r.delta[NETMON_NFS_SENT]) + ",";
-	std::snprintf(buf, sizeof(buf), "\"scale\":%.17g}\n", r.scale);
+	std::snprintf(
+		buf, sizeof(buf),
+		"\"nfs_tcp_tx\":%llu,\"nfs_tcp_rx\":%llu,\"scale\":%.17g}\n",
+		r.delta[NETMON_NFS_TCP_TX], r.delta[NETMON_NFS_TCP_RX],
+		r.scale);
 	return line + buf;
 }

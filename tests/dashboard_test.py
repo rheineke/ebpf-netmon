@@ -47,6 +47,9 @@ COUNTERS = {"tcp_tx": 1, "tcp_rx": 2, "udp_tx": 3, "udp_rx": 4, "nfs_read": 5}
 COUNTERS["nfs_write"] = 6
 COUNTERS["nfs_fetched"] = 7  # but in OLD_HOURS
 COUNTERS["nfs_sent"] = 8  # nor this
+# NFS's own TCP, part of tcp_tx and tcp_rx; nor these.
+COUNTERS["nfs_tcp_tx"] = 1
+COUNTERS["nfs_tcp_rx"] = 2
 # Hours a netmon before nfs_fetched and nfs_sent wrote: one loaded into the
 # table before it had the columns (load), one raw only until convert.
 OLD_HOURS = {("pi-b", 0), ("pi-b", HOURS - 1)}
@@ -158,7 +161,8 @@ def load(test_dir):
                     row |= {"comm": f"proc{i % 2}", "scale": SCALE}
                     row |= COUNTERS
                     if (host, h) in OLD_HOURS:
-                        del row["nfs_fetched"], row["nfs_sent"]
+                        for name in LATER:
+                            del row[name]
                     f.write(json.dumps(row) + "\n")
             with open(path.with_name(f"{hour:%H}.interfaces.jsonl"), "w") as f:
                 for i in range(ROWS):
@@ -344,6 +348,9 @@ def check(test_dir):
     check_eq("rows without nfs_fetched, live", int(query(nulls)[0]["n"]), 2 * ROWS)
     nulls = "SELECT countIf(nfs_sent IS NULL) AS n FROM netmon.traffic_live"
     check_eq("rows without nfs_sent, live", int(query(nulls)[0]["n"]), 2 * ROWS)
+    nulls = "SELECT countIf(nfs_tcp_tx IS NULL AND nfs_tcp_rx IS NULL) AS n"
+    nulls += " FROM netmon.traffic_live"
+    check_eq("rows without NFS's TCP, live", int(query(nulls)[0]["n"]), 2 * ROWS)
     # Through the REST catalog, or else the newest metadata file.
     if CATALOG:
         sql = "SELECT engine FROM system.databases WHERE name = 'netmon_lake'"
@@ -418,24 +425,24 @@ def check(test_dir):
                 check_eq(f"{title}: bytes", round(total), moved)
                 check_eq(f"{title}: buckets", len({r["time"] for r in rows}), HOURS)
                 continue
-            want = (
-                {
-                    "Network by process (top 10)": 10,
-                    "Sent by process": 4,
-                    "Received by process": 6,
-                    "NFS read by process": 5,
-                    "NFS written by process": 6,
-                    "NFS fetched by process": 7,
-                    "NFS sent by process": 8,
-                    "Network by user id": 10,
-                }[title]
-                * 2
-                * per_host
-            )
-            later = {"NFS fetched by process": "nfs_fetched"}
-            later["NFS sent by process"] = "nfs_sent"
-            if title in later:  # null in OLD_HOURS
-                want -= COUNTERS[later[title]] * len(OLD_HOURS) * ROWS * SCALE
+            # Each row's bytes from a netmon with the later counters, and
+            # from one before them (OLD_HOURS): each byte once in the first,
+            # NFS's TCP where it was moved in the second.
+            c = COUNTERS
+            sent = c["tcp_tx"] + c["udp_tx"] + c["nfs_sent"] - c["nfs_tcp_tx"]
+            received = c["tcp_rx"] + c["udp_rx"] + c["nfs_fetched"] - c["nfs_tcp_rx"]
+            new, old = {
+                "Network by process (top 10)": (sent + received, 10),
+                "Sent by process": (sent, 4),
+                "Received by process": (received, 6),
+                "NFS read by process": (5, 5),
+                "NFS written by process": (6, 6),
+                "NFS fetched by process": (7, 0),
+                "NFS sent by process": (8, 0),
+                "Network by user id": (sent + received, 10),
+            }[title]
+            old_rows = len(OLD_HOURS) * ROWS * SCALE
+            want = new * (2 * per_host - old_rows) + old * old_rows
             check_eq(f"{title}: bytes", round(total), want)
             check_eq(f"{title}: buckets", len({r["time"] for r in rows}), HOURS)
         elif panel["type"] == "heatmap":
@@ -626,7 +633,7 @@ def ranked_rows(series):
     return "(" + " UNION ALL ".join(rows) + ")"
 
 
-LATER = ("nfs_fetched", "nfs_sent")
+LATER = ("nfs_fetched", "nfs_sent", "nfs_tcp_tx", "nfs_tcp_rx")
 NULL = object()  # ranked_rows: a report without LATER
 
 

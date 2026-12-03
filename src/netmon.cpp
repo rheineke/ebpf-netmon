@@ -31,6 +31,7 @@
 #include "netmon.skel.h"
 #include "priority_sample.h"
 #include "report.h"
+#include "sock_layout.h"
 #include "tracefs.h"
 
 namespace {
@@ -717,10 +718,18 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
-	netmon_bpf *skel = netmon_bpf__open_and_load();
+	netmon_bpf *skel = netmon_bpf__open();
 	if (!skel) {
+		std::fprintf(stderr, "netmon: failed to open BPF program\n");
+		return 1;
+	}
+	// Without BTF, netmon.bpf.c's own offset, unchanged since 2010.
+	if (auto offset = kernel_sock_dport_offset())
+		skel->rodata->sk_dport_offset = *offset;
+	if (netmon_bpf__load(skel)) {
 		std::fprintf(stderr, "netmon: failed to load BPF program "
 				     "(run as root?)\n");
+		netmon_bpf__destroy(skel);
 		return 1;
 	}
 	int rc = run(skel, opts);

@@ -170,16 +170,24 @@ void test_json_row()
 	r.comm = "dd";
 	r.delta[NETMON_NFS_SENT] = 1234;
 	r.delta[NETMON_NFS_FETCHED] = 7;
+	r.delta[NETMON_TCP_TX] = 300;
+	r.delta[NETMON_NFS_TCP_TX] = 200;
+	r.delta[NETMON_NFS_TCP_RX] = 9;
 	r.scale = 1;
 	std::string with = json_row(1792666260, "pi", 10, r, true);
 	std::string without = json_row(1792666260, "pi", 10, r, false);
-	check(with.find("\"nfs_fetched\":7,\"nfs_sent\":1234,\"scale\":1}") !=
+	check(with.find("\"nfs_fetched\":7,\"nfs_sent\":1234,"
+			"\"nfs_tcp_tx\":200,\"nfs_tcp_rx\":9,\"scale\":1}") !=
 		      std::string::npos,
-	      "a row has nfs_sent when netmon counts it");
+	      "a row has nfs_sent when netmon counts it, and NFS's TCP");
 	check(without.find("nfs_sent") == std::string::npos &&
-		      without.find("\"nfs_fetched\":7,\"scale\":1}") !=
+		      without.find("\"nfs_fetched\":7,\"nfs_tcp_tx\":200,"
+				   "\"nfs_tcp_rx\":9,\"scale\":1}") !=
 			      std::string::npos,
 	      "and leaves it out, for null, when it doesn't");
+	// NFS's TCP is in TCP already: a row's weight counts it once.
+	check(r.total() == 1234 + 7 + 300,
+	      "a row's total leaves out NFS's TCP");
 }
 
 }  // namespace

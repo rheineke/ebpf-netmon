@@ -7,7 +7,9 @@ Each scenario runs in a process of its own and returns the bytes it moved,
 and netmon's TCP and UDP counts for that pid must match them exactly. The
 scenarios are the ways a probe can miscount: reads that sleep part way
 (MSG_WAITALL), peeks, an IPv6 socket sending to an IPv4 address, splice(),
-MPTCP, and many threads blocked in the kernel while others move data.
+MPTCP, and many threads blocked in the kernel while others move data. A
+connection to port 2049, an NFS server's, must count its client's bytes,
+and no others, as NFS's TCP too.
 netmon mounts tracefs itself in a container, so this test doesn't.
 """
 
@@ -25,7 +27,7 @@ import time
 
 # Not the NFS counters: tests/nfs_test.py checks those, and a clone on NFS
 # reads this script over NFS.
-COUNTERS = ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx")
+COUNTERS = ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx", "nfs_tcp_tx", "nfs_tcp_rx")
 PARKED = 12  # threads blocked in the kernel at once
 ODD_NAME = 'q"b\\\x01z'  # a process name with every byte JSON must escape
 SCENARIOS = {}
@@ -76,6 +78,40 @@ def tcp():
     client, conn = tcp_pair()
     got = send_and_drain(client, conn, 4 << 20)
     return {"tcp_tx": 4 << 20, "tcp_rx": got}
+
+
+@scenario
+def nfs_port():
+    """Both ends of a connection to port 2049: only the client's bytes are
+    NFS's, as the client's go to the server's port. Different amounts each
+    way, so a swap shows."""
+    server = socket.create_server(("127.0.0.1", 2049))
+    client = socket.create_connection(("127.0.0.1", 2049))
+    conn, _ = server.accept()
+    server.close()
+    asked, answered = 3 << 20, 1 << 20
+
+    def answer():
+        got = 0
+        while got < asked:
+            got += len(conn.recv(65536))
+        conn.sendall(b"r" * answered)
+        conn.close()
+
+    server_thread = threading.Thread(target=answer)
+    server_thread.start()
+    client.sendall(b"q" * asked)
+    got = 0
+    while chunk := client.recv(65536):
+        got += len(chunk)
+    server_thread.join()
+    client.close()
+    return {
+        "tcp_tx": asked + answered,
+        "tcp_rx": asked + got,
+        "nfs_tcp_tx": asked,
+        "nfs_tcp_rx": got,
+    }
 
 
 @scenario
@@ -285,7 +321,7 @@ def check_counts(rows, results):
             if row["pid"] == pid:
                 comms.add(row["comm"])
                 for k in COUNTERS:
-                    got[k] += row[k]
+                    got[k] += row.get(k, 0)
         if "skip" in want:
             print(f"skip: {name}: {want['skip']}")
             continue

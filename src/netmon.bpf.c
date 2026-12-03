@@ -4,12 +4,14 @@
  * NFS file bytes the server sent for each process's reads and took for its
  * writes.
  *
- * Nothing here reads kernel structs, only tracepoint records, integer return
- * values and process ids, so this needs no CO-RE and no kernel BTF.
- * Raspberry Pi kernels ship without /sys/kernel/btf/vmlinux.
+ * It reads tracepoint records, integer return values and process ids, and of
+ * kernel structs only a socket's remote port, at an offset user space gives
+ * it, so this needs no CO-RE and no kernel BTF. Raspberry Pi kernels ship
+ * without /sys/kernel/btf/vmlinux.
  */
 #include <linux/bpf.h>
 #include <linux/ptrace.h>
+#include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 
@@ -77,9 +79,29 @@ static __always_inline int account(enum netmon_counter counter, long bytes)
 			 1);
 }
 
+/*
+ * Where a socket keeps its remote port (struct sock_common's skc_dport, in
+ * network byte order), from the start of struct sock: byte 12 since 2010.
+ * netmon.cpp sets it from the kernel's BTF when there is any.
+ */
+const volatile __u32 sk_dport_offset = 12;
+#define NFS_PORT 2049
+
+/* Whether sk is connected to port 2049, an NFS server's. */
+static __always_inline int to_nfs_server(unsigned long long sk)
+{
+	__u16 dport = 0;
+
+	if (bpf_probe_read_kernel(&dport, sizeof(dport),
+				  (const void *)(sk + sk_dport_offset)))
+		return 0;
+	return dport == bpf_htons(NFS_PORT);
+}
+
 static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 					enum netmon_counter tcp,
-					enum netmon_counter udp)
+					enum netmon_counter udp,
+					enum netmon_counter nfs_tcp)
 {
 	if (m->family != AF_INET && m->family != AF_INET6)
 		return 0;
@@ -87,8 +109,19 @@ static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 	 * An MPTCP socket's subflows are TCP sockets the kernel drives
 	 * itself, without sock_sendmsg(), so its bytes count once, here.
 	 */
-	if (m->protocol == IPPROTO_TCP || m->protocol == IPPROTO_MPTCP)
-		return account(tcp, m->ret);
+	if (m->protocol == IPPROTO_TCP || m->protocol == IPPROTO_MPTCP) {
+		account(tcp, m->ret);
+		/*
+		 * The NFS client's own requests and replies, mostly sent and
+		 * received by kernel threads: counted again apart, as
+		 * NFS_SENT and NFS_FETCHED charge their file bytes to the
+		 * processes that asked for them.
+		 */
+		if (m->protocol == IPPROTO_TCP && m->ret > 0 &&
+		    to_nfs_server(m->sk))
+			account(nfs_tcp, m->ret);
+		return 0;
+	}
 	if (m->protocol == IPPROTO_UDP || m->protocol == IPPROTO_UDPLITE)
 		return account(udp, m->ret);
 	return 0;
@@ -106,7 +139,7 @@ static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 SEC("tracepoint/sock/sock_send_length")
 int sock_send_length(const struct netmon_sock_msg_length *m)
 {
-	return account_sock(m, NETMON_TCP_TX, NETMON_UDP_TX);
+	return account_sock(m, NETMON_TCP_TX, NETMON_UDP_TX, NETMON_NFS_TCP_TX);
 }
 
 SEC("tracepoint/sock/sock_recv_length")
@@ -115,7 +148,7 @@ int sock_recv_length(const struct netmon_sock_msg_length *m)
 	/* A peek leaves the bytes for the read that follows. */
 	if (m->flags & (MSG_PEEK | MSG_ERRQUEUE))
 		return 0;
-	return account_sock(m, NETMON_TCP_RX, NETMON_UDP_RX);
+	return account_sock(m, NETMON_TCP_RX, NETMON_UDP_RX, NETMON_NFS_TCP_RX);
 }
 
 /*
