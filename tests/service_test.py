@@ -1,6 +1,7 @@
 """Checks the netmon service as scripts/install_service.sh installs it: it
-runs sandboxed with only CAP_BPF and CAP_PERFMON, and its hourly files count
-this process's traffic exactly. Its private network has only a loopback, yet
+runs sandboxed with only CAP_BPF and CAP_PERFMON, is started only once it
+counts (Type=notify), and its hourly files count this process's traffic
+exactly, sent at once. Its private network has only a loopback, yet
 its interface files count the host's: lo carried this process's traffic.
 Needs systemd and sudo; CI runs it:
 
@@ -99,6 +100,10 @@ def main():
     if sorted(caps) != ["cap_bpf", "cap_perfmon"]:
         fail(f"capabilities {caps}, want only cap_bpf and cap_perfmon")
     print("ok  : running, with only cap_bpf and cap_perfmon")
+    # Started only once it counts, so traffic from now on is in its files.
+    if show("Type") != "notify":
+        fail(f"Type={show('Type')}, want notify")
+    print("ok  : Type=notify: started once its probes count")
 
     start = time.time()
     want = move_traffic()

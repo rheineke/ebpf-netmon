@@ -29,6 +29,7 @@
 #include "layouts.h"
 #include "netmon.h"
 #include "netmon.skel.h"
+#include "notify.h"
 #include "priority_sample.h"
 #include "report.h"
 #include "sock_layout.h"
@@ -652,6 +653,10 @@ int run(netmon_bpf *skel, const Options &opts)
 	if (!opts.json)
 		sleep_to_boundary(opts.interval_s);
 	collect_map(map_fd, prev, use_proc);
+	// Counting: under systemd (Type=notify), `systemctl start` returns now.
+	if (!notify_ready(std::getenv("NOTIFY_SOCKET")))
+		std::fprintf(stderr,
+			     "netmon: couldn't tell systemd it is ready\n");
 	std::optional<InterfaceLog> interfaces;
 	if (!opts.out_dir.empty())
 		interfaces.emplace(opts.out_dir);

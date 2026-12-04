@@ -324,7 +324,9 @@ scripts/install_service.sh
 ```
 
 It installs `netmon` and a systemd service that reports every 10 seconds
-to `/var/lib/netmon/raw`. The raw files are kept as written; converting
+to `/var/lib/netmon/raw`. The service tells systemd it has started
+(`Type=notify`) only once its probes count, so `systemctl start` returns
+then, and the traffic that follows is in its reports. The raw files are kept as written; converting
 them to Parquet is a separate step. Nothing deletes old files yet. An idle
 Pi writes about 650 rows (120 KB) an hour, or 3 MB a day; busier Pis write
 more. The interface files add 360 rows (50 KB) an hour for each interface
