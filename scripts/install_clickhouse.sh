@@ -124,14 +124,24 @@ else
   # a table whose folder is missing (the share is down, or the converter
   # hasn't made it yet) keeps its old definition and works again later.
   clickhouse-client -q 'CREATE DATABASE IF NOT EXISTS netmon_lake'
-  for table in traffic interfaces; do
+  for table in traffic interfaces router; do
+    if ! sudo test -d "$warehouse/netmon/$table/metadata"; then
+      echo "no netmon.$table table in $warehouse (is the share up?):" \
+        "run scripts/install_converter.sh first" >&2
+      exit 1
+    fi
     clickhouse-client -q "
       CREATE OR REPLACE TABLE netmon_lake.\`netmon.$table\`
       ENGINE = IcebergLocal('$warehouse/netmon/$table')"
   done
 fi
-# The views need the converter's columns: without one, replacing the live
-# view would fail halfway and leave it broken.
+# The views need the converter's tables and columns: without one, replacing
+# the live views would fail halfway and leave them broken.
+if ! clickhouse-client -q "SELECT 1 FROM netmon_lake.\`netmon.router\` LIMIT 0" \
+  >/dev/null 2>&1; then
+  echo "there is no netmon.router table yet: run scripts/install_converter.sh first" >&2
+  exit 1
+fi
 for column in nfs_fetched nfs_sent; do
   if ! clickhouse-client -q \
     "SELECT $column FROM netmon_lake.\`netmon.traffic\` LIMIT 0" >/dev/null 2>&1; then

@@ -36,7 +36,8 @@ cd "$(dirname "$0")/.."
 # goes by that, not by folder: files captured under another name would load
 # as that host's. Only files it would load (its window is 7 days) matter,
 # and a file's first row shows its name.
-others=$(sudo find /var/lib/netmon/raw -name '*.jsonl' -mtime -8 -exec awk \
+others=$(sudo find /var/lib/netmon/raw /var/lib/netmon-router/raw -name '*.jsonl' \
+  -mtime -8 -exec awk \
   -v h="\"host\":\"$host\"" 'FNR == 1 { if (!index($0, h)) print FILENAME; nextfile }' \
   {} + 2>/dev/null | head -3)
 if [ -n "$others" ]; then
@@ -57,6 +58,10 @@ while systemctl show -p ActiveState --value netmon-sync.service \
   sleep 2
 done
 scripts/add_netmon_user.sh "$dest"
+# The sync copies the router's counters too (scripts/install_router.sh),
+# which netmon writes here; empty without a router to read.
+sudo install -d -o netmon -g users -m 755 /var/lib/netmon-router \
+  /var/lib/netmon-router/raw
 
 # Claim DEST for this machine (scripts/sync_id.sh), unless another one has.
 sudo install -D -m 755 scripts/sync_id.sh /opt/netmon/sync_id.sh

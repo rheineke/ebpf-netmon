@@ -1,4 +1,4 @@
-<!-- Grafana's user may only read the netmon views and the two Iceberg
+<!-- Grafana's user may only read the netmon views and the three Iceberg
      tables. The views of raw files read them as netmon_views, which can't
      log in. The server listens on 127.0.0.1 only. -->
 <clickhouse>
@@ -29,6 +29,7 @@
                 <!-- For the plain views of the tables (views.sql). -->
                 <query>GRANT SELECT ON netmon_lake.`netmon.traffic`</query>
                 <query>GRANT SELECT ON netmon_lake.`netmon.interfaces`</query>
+                <query>GRANT SELECT ON netmon_lake.`netmon.router`</query>
             </grants>
         </grafana>
         <!-- The definer of the views of raw files; no networks, so no
@@ -42,6 +43,7 @@
                 <!-- The Iceberg tables (install_clickhouse.sh). -->
                 <query>GRANT SELECT ON netmon_lake.`netmon.traffic`</query>
                 <query>GRANT SELECT ON netmon_lake.`netmon.interfaces`</query>
+                <query>GRANT SELECT ON netmon_lake.`netmon.router`</query>
                 <query>GRANT FILE, CREATE TEMPORARY TABLE ON *.*</query>
             </grants>
         </netmon_views>

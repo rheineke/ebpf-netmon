@@ -1,10 +1,11 @@
 -- install_clickhouse.sh replaces @RAW@ with an absolute path and makes the
--- Iceberg tables netmon_lake.`netmon.traffic` and netmon_lake.`netmon.interfaces`:
--- the REST catalog's, or IcebergLocal tables over their warehouse folders.
+-- Iceberg tables netmon_lake.`netmon.traffic`, netmon_lake.`netmon.interfaces`
+-- and netmon_lake.`netmon.router`: the REST catalog's, or IcebergLocal tables
+-- over their warehouse folders.
 -- The views of the tables are plain (SQL SECURITY INVOKER), so ClickHouse
 -- takes a query's time filter down to the table and opens only the days it
 -- needs. Through a view that runs as another user, 26.11 and later open
--- every data file. So readers need SELECT on netmon.* and the two tables.
+-- every data file. So readers need SELECT on netmon.* and the three tables.
 -- Only the views of raw files run as netmon_views (users.d/grafana.xml),
 -- which may read files.
 CREATE DATABASE IF NOT EXISTS netmon;
@@ -54,8 +55,10 @@ FROM file(
      nfs_fetched Nullable(Int64), nfs_sent Nullable(Int64)'
 )
 WHERE hour >= toDate(now('UTC')) - 1
-    -- HH.interfaces.jsonl: the interfaces' rows, below.
+    -- HH.interfaces.jsonl and HH.router.jsonl: the interfaces' and the
+    -- router's rows, below.
     AND NOT endsWith(_path, '.interfaces.jsonl')
+    AND NOT endsWith(_path, '.router.jsonl')
     AND NOT match(substring(_path, length('@RAW@') + 1), '/[.#@]')
     -- Each host's loaded hours, and each hour as '/', which no host or
     -- folder is called, for files with no host folder. ClickHouse makes one
@@ -132,3 +135,55 @@ SELECT ts, host, interval_s, interface, rx_bytes, rx_packets, tx_bytes,
 FROM netmon.interfaces
 UNION ALL
 SELECT * FROM netmon.interfaces_raw;
+
+-- What each router port moved between reads (tools/router_poll.py), as the
+-- router counts it, Ethernet's checksum too: rx is what the device on the
+-- port sent. device is the name given to the port, or NULL. Loaded hours,
+-- and then with the raw files' recent rows, as above.
+CREATE OR REPLACE VIEW netmon.router
+SQL SECURITY INVOKER AS
+SELECT * FROM netmon_lake.`netmon.router`;
+
+CREATE OR REPLACE VIEW netmon.router_raw
+DEFINER = netmon_views SQL SECURITY DEFINER AS
+WITH
+    arrayFilter(p -> p != '', splitByChar('/', substring(_path, length('@RAW@') + 1)))
+        AS parts,
+    parts[-3] AS folder,
+    parseDateTimeOrNull(
+        concat(parts[-2], ' ', parts[-1]), '%Y-%m-%d %H.router.jsonl', 'UTC'
+    ) AS hour
+SELECT DISTINCT toDateTime64(ts, 6, 'UTC') AS ts, host, interval_s,
+    toValidUTF8(router) AS router, toValidUTF8(port) AS port,
+    if(device IS NULL, NULL, toValidUTF8(device)) AS device, rx_bytes,
+    rx_packets, tx_bytes, tx_packets
+FROM file(
+    -- Both layouts, RAW/HOST/DAY and RAW/DAY, of yesterday and today (UTC).
+    concat('@RAW@/{*/,}{', toString(toDate(now('UTC')) - 1), ',',
+        toString(toDate(now('UTC'))), '}/*.router.jsonl'),
+    JSONEachRow,
+    'ts UInt32, host String, interval_s Int32, router String, port String,
+     device Nullable(String), rx_bytes Int64, rx_packets Int64,
+     tx_bytes Int64, tx_packets Int64'
+)
+WHERE hour >= toDate(now('UTC')) - 1
+    AND NOT match(substring(_path, length('@RAW@') + 1), '/[.#@]')
+    AND (if(folder = '', '/', folder), hour) NOT IN (
+        SELECT DISTINCT arrayJoin([host, '/']), toStartOfHour(ts)
+        FROM netmon_lake.`netmon.router`
+        WHERE ts >= toDate(now('UTC')) - 1
+    )
+    AND (host, toStartOfHour(toDateTime(ts, 'UTC'))) NOT IN (
+        SELECT DISTINCT arrayJoin([host, '/']), toStartOfHour(ts)
+        FROM netmon_lake.`netmon.router`
+        WHERE ts >= toDate(now('UTC')) - 1
+    )
+SETTINGS input_format_allow_errors_num = 100;
+
+CREATE OR REPLACE VIEW netmon.router_live
+SQL SECURITY INVOKER AS
+SELECT ts, host, interval_s, router, port, device, rx_bytes, rx_packets,
+    tx_bytes, tx_packets
+FROM netmon.router
+UNION ALL
+SELECT * FROM netmon.router_raw;
