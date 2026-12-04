@@ -155,6 +155,25 @@ sudo systemctl start netmon-sync.service
 sudo test -f "$dest/2026-01-01/01.jsonl" || fail "a local delete removed the shared copy"
 echo "ok  : never deletes"
 
+# The router's counters (tools/router_poll.py), which netmon writes to a
+# folder of its own, go to the same place, and are checked for the host name
+# too.
+router_raw=/var/lib/netmon-router/raw
+[ "$(sudo stat -c %U "$router_raw")" = netmon ] || fail "netmon doesn't own $router_raw"
+sudo -u netmon mkdir -p "$router_raw/2026-01-01"
+row 4 | sudo -u netmon tee "$router_raw/2026-01-01/00.router.jsonl" >/dev/null
+sudo systemctl start netmon-sync.service
+sudo cmp -s "$router_raw/2026-01-01/00.router.jsonl" "$dest/2026-01-01/00.router.jsonl" \
+  || fail "the router's file wasn't copied"
+check 00.jsonl "and netmon's beside it"
+row 1 "$host-old" | sudo -u netmon tee "$router_raw/2026-01-01/01.router.jsonl" >/dev/null
+if NETMON_UID=4321 scripts/install_sync.sh "$share" >/dev/null 2>&1; then
+  fail "took router files captured under another host name"
+fi
+sudo rm "$router_raw/2026-01-01/01.router.jsonl"
+NETMON_UID=4321 scripts/install_sync.sh "$share" >/dev/null
+echo "ok  : copies the router's files, and checks their host"
+
 # A file root can't hand over, as on a share that squashes root, stops the
 # installer, and the sync stays paused until a re-run succeeds.
 sudo touch "$dest/stuck"

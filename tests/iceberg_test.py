@@ -79,6 +79,23 @@ def write_interfaces(raw, host, start, reports, extra=""):
     return path
 
 
+def write_router(raw, host, start, reads, extra=""):
+    """Writes reads of a router's eth1 (named pi-a) and wlan0 (unnamed),
+    each moving 2000/20 in and 1000/10 out."""
+    path = raw / host / start.strftime("%Y-%m-%d") / start.strftime("%H.router.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        for i in range(reads):
+            for port, device in (("eth1", "pi-a"), ("wlan0", None)):
+                row = {"ts": int(start.timestamp()) + 10 * (i + 1), "host": host}
+                row |= {"interval_s": 10, "router": "router-a", "port": port}
+                row |= {"device": device, "rx_bytes": 2000, "rx_packets": 20}
+                row |= {"tx_bytes": 1000, "tx_packets": 10}
+                f.write(json.dumps(row) + "\n")
+        f.write(extra)
+    return path
+
+
 def readable(table):
     """Whether every snapshot's files are all there."""
     try:
@@ -382,7 +399,11 @@ def check_interfaces():
     check(
         "run markers",
         [to_iceberg.marker_for("/var/lib/x/run.json", k) for k in to_iceberg.KINDS],
-        ["/var/lib/x/run.json", "/var/lib/x/run-interfaces.json"],
+        [
+            "/var/lib/x/run.json",
+            "/var/lib/x/run-interfaces.json",
+            "/var/lib/x/run-router.json",
+        ],
     )
     with tempfile.TemporaryDirectory() as tmp:
         raw, warehouse = Path(tmp) / "raw", Path(tmp) / "warehouse"
@@ -444,7 +465,11 @@ def check_interfaces():
         check(
             "main() runs both tables",
             [line for line in out.stdout.splitlines() if line.startswith("added")],
-            ["added 0 rows to netmon.traffic", "added 8 rows to netmon.interfaces"],
+            [
+                "added 0 rows to netmon.traffic",
+                "added 8 rows to netmon.interfaces",
+                "added 0 rows to netmon.router",
+            ],
         )
         check("and leaves no markers", sorted(Path(tmp).glob("run*.json")), [])
         stopped = subprocess.run(
@@ -476,6 +501,89 @@ def check_interfaces():
         after = to_iceberg.open_table(warehouse, kind=interfaces).scan().to_arrow()
         check(
             "and keeps their rows",
+            sorted(after.to_pylist(), key=str),
+            sorted(before.to_pylist(), key=str),
+        )
+
+
+def check_router():
+    """Router files (tools/router_poll.py) load into netmon.router, and only
+    there, with device null for ports without a name."""
+    router = to_iceberg.ROUTER
+    day = Path("raw/pi/2026-10-22")
+    check(
+        "each kind takes only its own files",
+        [
+            to_iceberg.hour_of(day / name, kind.suffix)
+            for kind in to_iceberg.KINDS
+            for name in ("11.router.jsonl",)
+        ],
+        [None, None, NOW.replace(hour=11, minute=0)],
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        raw, warehouse = Path(tmp) / "raw", Path(tmp) / "warehouse"
+        h10 = NOW.replace(hour=10, minute=0)
+        write_hour(raw, "pi-b", h10, 2)
+        write_interfaces(raw, "pi-b", h10, 2)
+        path = write_router(raw, "pi-b", h10, 3)
+        good = json.loads(path.read_text().splitlines()[0])
+        with open(path, "a") as f:
+            for row in ({"port": None}, {"device": 5}, {"rx_bytes": "1"}):
+                f.write(json.dumps(good | row) + "\n")
+            f.write(json.dumps({k: v for k, v in good.items() if k != "device"}) + "\n")
+        write_router(raw, "pi-b", h10 + dt.timedelta(hours=2), 4)  # this hour
+        check(
+            "router rows load, odd ones skipped, a missing device null",
+            to_iceberg.convert(raw, warehouse, NOW, kind=router),
+            6 + 1,
+        )
+        table = to_iceberg.open_table(warehouse, kind=router)
+        rows = table.scan().to_arrow()
+        check("the router table", table.name(), ("netmon", "router"))
+        check(
+            "its columns",
+            rows.schema.names,
+            ["ts", "host", "interval_s", "router", "port", "device"]
+            + to_iceberg.IFACE_COUNTERS,
+        )
+        check(
+            "devices",
+            sorted(rows["device"].to_pylist(), key=str),
+            [None] * 4 + ["pi-a"] * 3,
+        )
+        check(
+            "its totals",
+            [sum(rows[c].to_pylist()) for c in to_iceberg.IFACE_COUNTERS],
+            [14_000, 140, 7_000, 70],
+        )
+        check(
+            "the other tables take none of its rows",
+            [
+                to_iceberg.convert(raw, warehouse, NOW, kind=kind)
+                for kind in (to_iceberg.TRAFFIC, to_iceberg.INTERFACES)
+            ],
+            [2, 4],
+        )
+        check(
+            "then nothing",
+            to_iceberg.convert(raw, warehouse, NOW, kind=router),
+            0,
+        )
+        month = NOW + dt.timedelta(days=30)
+        write_router(raw, "pi-b", h10 + dt.timedelta(hours=1), 1)
+        check(
+            "an hour on: that hour and the one being written before",
+            to_iceberg.convert(
+                raw, warehouse, NOW + dt.timedelta(hours=1), kind=router
+            ),
+            2 + 8,
+        )
+        before = to_iceberg.open_table(warehouse, kind=router).scan().to_arrow()
+        done = to_iceberg.maintain(warehouse, month, kind=router)
+        check("maintenance compacts the router's day", done["days compacted"], 1)
+        after = to_iceberg.open_table(warehouse, kind=router).scan().to_arrow()
+        check(
+            "and keeps its rows",
             sorted(after.to_pylist(), key=str),
             sorted(before.to_pylist(), key=str),
         )
@@ -604,6 +712,7 @@ def main():
     check_backlog_and_clock()
     check_skips()
     check_interfaces()
+    check_router()
     check_new_column()
     check_crash_recovery()
     with tempfile.TemporaryDirectory() as tmp:

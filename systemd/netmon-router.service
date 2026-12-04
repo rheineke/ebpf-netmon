@@ -1,0 +1,45 @@
+# Records a router's per-port traffic counters over SNMP
+# (tools/router_poll.py) to /var/lib/netmon-router/raw/YYYY-MM-DD/HH.router.jsonl
+# (UTC), which the sync copies with netmon's raw files. Install with
+# scripts/install_router.sh, which writes ROUTER and PORTS to
+# /etc/default/netmon-router. The router's login is in
+# /etc/netmon-router/snmp.conf (scripts/configure_router_snmp.sh).
+[Unit]
+Description=netmon router port counters (SNMP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=netmon
+EnvironmentFile=/etc/default/netmon-router
+# The login alone, not the system's /etc/snmp, whose settings would change
+# the login or how net-snmp prints what it reads.
+Environment=SNMPCONFPATH=/etc/netmon-router
+ExecStart=/usr/bin/python3 /opt/netmon/router_poll.py --router ${ROUTER} \
+  --ports ${PORTS} --out /var/lib/netmon-router/raw
+Restart=on-failure
+RestartSec=10
+StateDirectory=netmon-router
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Not ProtectClock: it also blocks reading the clock's state, which the
+# poller waits on at boot.
+
+[Install]
+WantedBy=multi-user.target
