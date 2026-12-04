@@ -626,18 +626,25 @@ copies beside netmon's files and the converter loads into `netmon.router`:
 
 The counts are the router's: `rx` is what it received on the port, which is
 what the device there sent. `device` names the port's device, as given to
-the installer, or is null. It reads the interfaces that are up and whose
-names match `--interfaces` (`eth` and `wlan` ports by default), looks them
-up again every 5 minutes, and counts from zero after a router restart. Its
-first read only sets where it counts from. A router's agent may keep its
-counters a few seconds between refreshes, so bytes can move from one
-10-second row to the next; the totals don't change. A switched port counts
-traffic between two machines on the router, which never reaches its
-processor, as well as the internet's.
+the installer, or is null. It reads the interfaces whose names match
+`--interfaces` (`eth` and `wlan` ports by default), up or down, so a port
+whose machine restarts loses nothing, and looks them up again every 5
+minutes, at once if an index names another interface. Its first read only
+sets where it counts from. A port with a counter below its last value counts
+from zero, as after a router restart, and if the router says it has been up
+for less time than since the last read, every port does, over the time it
+has been up. A row after missed reads holds their bytes too, with
+`interval_s` saying how long it covers, and the dashboard shares them out
+over that time, within its range; the heatmap leaves a gap of over 5 minutes
+blank. It logs the ports in `PORTS` that no interface has. A router's agent
+may refresh its counters only every few seconds (3 on one tested), so a
+10-second row can hold 9 or 12 seconds of traffic; the totals don't change.
+A switched port counts traffic between two machines on the router, which
+never reaches its processor, as well as the internet's.
 
-On one machine, which needs the sync (see Several Pis), with SNMPv3 on in
-the router (read-only; on Synology's SRM: Control Panel, Services, System
-Services, SNMP), and the converter upgraded first:
+On one machine only, as two pollers of a router would count each port
+twice, which needs the sync (see Several Pis), with SNMPv3 on in the router
+(read-only), and the converter upgraded first:
 
 ```sh
 scripts/configure_router_snmp.sh [ROUTER]           # asks for the login
@@ -645,21 +652,28 @@ scripts/install_router.sh ROUTER eth1=pi-a,eth2=pi-b,eth4=nas,eth0=internet
 scripts/install_sync.sh /mnt/nas/netmon/raw          # again, if older
 ```
 
-`configure_router_snmp.sh` stores the login in `/etc/netmon-router/snmp.conf`,
-readable only by `netmon`, which net-snmp's tools read so that no secret is
-on a command line. Routers that take only a user name and a password don't
-say which protocols they use, so it tries the usual ones and keeps the
-first the router answers; Synology's SRM 1.3 takes only MD5 with no
-encryption, so its counters cross the LAN in the clear and an eavesdropper
-there could try to guess the password offline: give it a long random one,
-and no SNMP from the internet. Name each Pi's port by its host name, as
-netmon reports it, and the dashboard's heatmap "Traffic netmon accounts
-for, by router port" sets the Pi's processes against its port, as the one
-above does against its interfaces, less 70 bytes a packet: the 66 of
-headers and Ethernet's 4-byte checksum, which the ports count too. Its
-buckets are whole minutes, as the router's reads and netmon's reports fall
-at different seconds. "Router ports" draws every port's traffic, named or
-not: the NAS, the internet, the Wi-Fi.
+`configure_router_snmp.sh` stores the login in
+`/etc/netmon-router/snmp.conf`, readable only by `netmon`, which net-snmp's
+tools read so that no secret is on a command line; the poller's
+`SNMPCONFPATH` holds that folder alone, so the system's `/etc/snmp` can
+change neither the login nor how the tools print what they read. Routers
+that take only a user name and a password don't say which protocols they
+use, so it tries the usual ones and keeps the first the router answers. Some
+take only MD5 with no encryption, so their counters cross the LAN in the
+clear and an eavesdropper there could try to guess the password offline:
+give it a long random one, and no SNMP from the internet. Name each Pi's
+port by its host name, as netmon reports it, if the Pi alone uses the port,
+through its only link: a Wi-Fi radio or a switch shared with other machines,
+or a second link of the Pi's, reads well under 100%. The dashboard's heatmap
+"Traffic netmon accounts for, by router port" sets the Pi's processes, less
+what they moved over loopback, which netmon counts both ways and no port
+carries, against its port, less 70 bytes a packet: the 66 of headers and
+Ethernet's 4-byte checksum, which the ports count too. Its buckets are whole
+minutes, and those of "Router ports" 30 seconds at least, so that each holds
+whole refreshes of the router's counters, and the newest shows once both the
+router's rows and netmon's, which arrive by separate syncs, hold all of it.
+"Router ports" draws every port's traffic, named or not: the NAS, the
+internet, the Wi-Fi.
 
 ### Alerts
 
