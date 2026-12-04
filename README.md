@@ -271,26 +271,30 @@ processes that asked for them. Files also carry `nfs_tcp_tx` and
 metadata calls (lookups, getattr, leases), RPC headers and retransmits, so
 only the file bytes move: each report, netmon splits its `nfs_fetched` over
 the rows' `nfs_tcp_rx` in proportion, at most all of each, and writes each
-row's share as `nfs_moved_rx`; `nfs_sent` likewise, as `nfs_moved_tx`. The
-dashboard's network panels take a row's moved share out and add its
-`nfs_fetched` and `nfs_sent` instead, so each byte counts once: file bytes
-for the process that asked, the rest of NFS's traffic where it was moved.
-Totals are exact while a report's file bytes are no more than its NFS
-traffic, which holds unless the NFS isn't told apart (below). Which row the
-rest stays with is an estimate, so a program that talks to an NFS server's
+row's share as `nfs_moved_rx`; `nfs_sent` likewise, as `nfs_moved_tx`. A READ
+or WRITE's file bytes can come a report or more after its wire bytes: a
+report's file bytes past its NFS traffic, up to what earlier reports left
+unmoved, come out of the rows that asked for them, as their `nfs_moved_rx`
+and `nfs_moved_tx`. The dashboard's network panels take a row's moved bytes
+out and add its `nfs_fetched` and `nfs_sent` instead, so each byte counts
+once: file bytes for the process that asked, the rest of NFS's traffic where
+it was moved. Totals count each byte once, except NFS that isn't told apart
+(below) and file bytes that never cross the wire (holes, with NFSv4.2's
+READ_PLUS) past what NFS's traffic left unmoved. Which row NFS's other
+traffic stays with is an estimate, so a program that talks to an NFS server's
 port itself (not the kernel's client) may lose some of its bytes to the NFS
 readers of the same report.
 
 The port is 2049, and up to 8 others that NFS mounts name (`port=`), which
 netmon reads from `/proc/1/mountinfo` (the host's, under systemd) at start
-and each minute, and logs; more are logged as not told apart. A port counts
-for any server, not only the mount's, so a mount on a common port (443, say)
-takes in other traffic to it too. To find a socket's, netmon reads its
-`skc_dport` at the offset the kernel's BTF gives, or without BTF (a
-Raspberry Pi), byte 12 of `struct sock_common`, where it has been since
-2010. NFS that isn't told apart counts twice (as TCP or UDP, and as file
-bytes): over UDP or RDMA (kernels since 5.6 build the client without UDP by
-default, as the Pi's does), on ports past the 8, and on a new mount's port
+and each minute, and logs when they change; more are logged as not told
+apart. A port counts for any server, not only the mount's, so a mount on a
+common port (443, say) takes in other traffic to it too. To find a socket's,
+netmon reads its `skc_dport` at the offset the kernel's BTF gives, or without
+BTF (a Raspberry Pi), byte 12 of `struct sock_common`, where it has been
+since 2010. NFS that isn't told apart counts twice (as TCP or UDP, and as
+file bytes): over UDP or RDMA (kernels since 5.6 build the client without UDP
+by default, as the Pi's does), on ports past the 8, and on a new mount's port
 until the next minute. Rows from a netmon before these counters have them
 null, and the panels count those rows' NFS traffic where it was moved, as
 before.

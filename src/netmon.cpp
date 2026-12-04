@@ -31,7 +31,6 @@
 #include "netmon.h"
 #include "netmon.skel.h"
 #include "notify.h"
-#include "priority_sample.h"
 #include "report.h"
 #include "sock_layout.h"
 #include "tracefs.h"
@@ -155,25 +154,6 @@ std::vector<Row> collect_map(int map_fd, Totals &prev, bool use_proc)
 			return process_name(pid, bpf_comm, use_proc);
 		},
 		prev);
-}
-
-// Keeps opts.sample rows, weighted by total bytes, and sets each row's scale.
-std::vector<Row> sample_rows(std::vector<Row> rows, size_t k,
-			     std::mt19937_64 &rng)
-{
-	std::vector<double> weights;
-	weights.reserve(rows.size());
-	for (const Row &r : rows)
-		weights.push_back(static_cast<double>(r.total()));
-	std::vector<Row> kept;
-	for (const PrioritySample &s : priority_sample(weights, k, rng)) {
-		kept.push_back(std::move(rows[s.index]));
-		kept.back().scale = s.scale;
-	}
-	std::sort(kept.begin(), kept.end(), [](const Row &a, const Row &b) {
-		return a.total() * a.scale > b.total() * b.scale;
-	});
-	return kept;
 }
 
 size_t rows_to_print(const std::vector<Row> &rows, const Options &opts)
@@ -694,14 +674,15 @@ int run(netmon_bpf *skel, const Options &opts)
 	// first report covers a whole interval; files count from the start.
 	if (!opts.json)
 		sleep_to_boundary(opts.interval_s);
+	std::optional<InterfaceLog> interfaces;
+	if (!opts.out_dir.empty())
+		interfaces.emplace(opts.out_dir);
 	collect_map(map_fd, prev, use_proc);
 	// Counting: under systemd (Type=notify), `systemctl start` returns now.
 	if (!notify_ready(std::getenv("NOTIFY_SOCKET")))
 		std::fprintf(stderr,
 			     "netmon: couldn't tell systemd it is ready\n");
-	std::optional<InterfaceLog> interfaces;
-	if (!opts.out_dir.empty())
-		interfaces.emplace(opts.out_dir);
+	NfsCarry nfs_carry;
 	std::mt19937_64 rng(std::random_device{}());
 	const std::string host = host_name();
 	HourlyFiles files(opts.out_dir);
@@ -736,10 +717,8 @@ int run(netmon_bpf *skel, const Options &opts)
 		auto rows = collect_map(map_fd, prev, use_proc);
 		int interval_s = interval_seconds(Clock::now() - last_report);
 		last_report = Clock::now();
-		// Over all rows, before sampling keeps some.
-		move_nfs(rows, probes.counts_fetched(), probes.counts_sent());
-		if (opts.sample)
-			rows = sample_rows(std::move(rows), opts.sample, rng);
+		rows = report_rows(std::move(rows), nfs_carry, opts.sample,
+				   rng);
 		if (!opts.json) {
 			print_table(rows, opts, interval_s);
 			continue;

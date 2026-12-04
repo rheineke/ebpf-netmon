@@ -390,31 +390,42 @@ def check_nfs_tcp(rows, sent_counted):
 
 def check_nfs_moved(rows, sent_counted):
     """Each report moves its file bytes off the rows that carried them on the
-    wire (nfs_moved_rx, nfs_moved_tx): all of them, or all the wire bytes if
-    fewer, to within a byte a row (each row's share is rounded down), no row
-    more than its own, and none where netmon doesn't count the file bytes
-    (rows without nfs_fetched or nfs_sent). So the panels' sum, TCP less the
-    moved share plus the file bytes, is the TCP's, each byte once."""
+    wire (nfs_moved_rx, nfs_moved_tx): all of them, or if fewer, its wire
+    bytes plus those earlier reports left unmoved (a READ or WRITE's file
+    bytes can come a report or more after its wire bytes), to within a byte
+    a row and way (each share is rounded down). A row moves no more than its
+    own NFS TCP and file bytes, and none where netmon doesn't count the file
+    bytes (rows without nfs_fetched or nfs_sent). So the panels' sum, TCP
+    less the moved bytes plus the file bytes, counts each byte once."""
     reports = {}
     for row in rows:
         reports.setdefault(row["ts"], []).append(row)
     moved = dict.fromkeys(("rx", "tx"), 0)
+    twice = dict.fromkeys(("rx", "tx"), 0)
+    left = dict.fromkeys(("rx", "tx"), 0)
     last = max(reports)
     for ts, report in sorted(reports.items()):
         for way, files in (("rx", "nfs_fetched"), ("tx", "nfs_sent")):
             wire = sum(r[f"nfs_tcp_{way}"] for r in report)
+            file = sum(r.get(files, 0) for r in report)
             got = sum(r[f"nfs_moved_{way}"] for r in report)
-            over = [r for r in report if r[f"nfs_moved_{way}"] > r[f"nfs_tcp_{way}"]]
+            over = [
+                r
+                for r in report
+                if r[f"nfs_moved_{way}"] > r[f"nfs_tcp_{way}"] + r.get(files, 0)
+            ]
             if over:
-                sys.exit(f"FAIL: nfs_moved_{way} over the row's NFS TCP: {over[0]}")
-            want = min(sum(r.get(files, 0) for r in report), wire)
+                sys.exit(f"FAIL: nfs_moved_{way} over the row's NFS bytes: {over[0]}")
+            want = min(file, wire + left[way])
             # The last, a stop's, can share its second with the report before,
             # and two reports can move less than their sums would.
-            least = want - len(report) + 1 if ts != last else 0
+            least = want - 2 * len(report) + 1 if ts != last else 0
             if not least <= got <= want:
                 sys.exit(f"FAIL: report {ts} moved {got} {way}, want {want}")
+            left[way] += wire - want
             moved[way] += got
-    print(f"NFS moved, all reports: {moved}")
+            twice[way] += file - got
+    print(f"NFS moved, all reports: {moved}; file bytes not moved: {twice}")
     if not moved["rx"] or (sent_counted and not moved["tx"]):
         sys.exit("FAIL: no NFS bytes moved")
 
