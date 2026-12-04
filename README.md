@@ -275,19 +275,25 @@ row's share as `nfs_moved_rx`; `nfs_sent` likewise, as `nfs_moved_tx`. The
 dashboard's network panels take a row's moved share out and add its
 `nfs_fetched` and `nfs_sent` instead, so each byte counts once: file bytes
 for the process that asked, the rest of NFS's traffic where it was moved.
-Totals are exact; which row the rest stays with is an estimate, so a program
-that talks to port 2049 itself (not the kernel's client) may lose some of
-its bytes to the NFS readers of the same report.
+Totals are exact while a report's file bytes are no more than its NFS
+traffic, which holds unless the NFS isn't told apart (below). Which row the
+rest stays with is an estimate, so a program that talks to an NFS server's
+port itself (not the kernel's client) may lose some of its bytes to the NFS
+readers of the same report.
 
-The port is 2049, and any other that an NFS mount names (`port=`), up to 8,
-which netmon reads from `/proc/1/mountinfo` at start and each minute. To
-find a socket's, netmon reads its `skc_dport` at the offset the kernel's BTF
-gives, or without BTF (a Raspberry Pi), byte 12 of `struct sock_common`,
-where it has been since 2010. NFS over UDP or RDMA isn't told apart, and
-counts twice (as UDP and as file bytes); kernels since 5.6 build the client
-without UDP by default, as the Pi's does. Rows from a netmon before these
-counters have them null, and the panels count those rows' NFS traffic where
-it was moved, as before.
+The port is 2049, and up to 8 others that NFS mounts name (`port=`), which
+netmon reads from `/proc/1/mountinfo` (the host's, under systemd) at start
+and each minute, and logs; more are logged as not told apart. A port counts
+for any server, not only the mount's, so a mount on a common port (443, say)
+takes in other traffic to it too. To find a socket's, netmon reads its
+`skc_dport` at the offset the kernel's BTF gives, or without BTF (a
+Raspberry Pi), byte 12 of `struct sock_common`, where it has been since
+2010. NFS that isn't told apart counts twice (as TCP or UDP, and as file
+bytes): over UDP or RDMA (kernels since 5.6 build the client without UDP by
+default, as the Pi's does), on ports past the 8, and on a new mount's port
+until the next minute. Rows from a netmon before these counters have them
+null, and the panels count those rows' NFS traffic where it was moved, as
+before.
 
 To check it on a machine with an NFS mount (the directory is optional and
 must be writable):
@@ -693,7 +699,7 @@ minute ("Host stopped reporting" every 2), in
 | Rule | Fires when |
 |---|---|
 | Host stopped reporting | a host seen in the last day has had no rows for 2 minutes at 5 checks in a row (about 10 minutes) |
-| Program moving over 10 MB/s | one program (all its processes on a host) averages over 10 MB/s sent or received for 5 minutes |
+| Program moving over 10 MB/s | one program (all its processes on a host) averages over 10 MB/s sent or received for 5 minutes, each byte once as in the network panels |
 | Iceberg converter behind | the newest row in Iceberg is over 2 hours old |
 
 To get them by email, run this on the Grafana machine, in a terminal:

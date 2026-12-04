@@ -97,6 +97,37 @@ void test_deltas()
 	      "a counter that went backwards counts from zero");
 }
 
+// The BPF program adds a send to TCP_TX, then to NFS_TCP_TX: a read between
+// the two sees more NFS than TCP.
+void test_torn_nfs()
+{
+	FakeMap map;
+	auto nfs = [](unsigned long long tcp, unsigned long long nfs_tcp) {
+		netmon_traffic t = traffic(tcp, "kworker");
+		t.bytes[NETMON_NFS_TCP_TX] = nfs_tcp;
+		return t;
+	};
+	map.entries = {{10, nfs(100, 100)}};
+	Totals prev;
+	map.collect(prev);
+	map.entries[10] = nfs(100, 150);  // the NFS add, not the TCP one
+	check(map.collect(prev).empty(), "NFS's TCP alone is no row");
+	map.entries[10] = nfs(150, 150);
+	auto rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].delta[NETMON_TCP_TX] == 50 &&
+		      rows[0].delta[NETMON_NFS_TCP_TX] == 50,
+	      "but counts in the next report");
+	map.entries[10] = nfs(250, 300);
+	rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].delta[NETMON_TCP_TX] == 100 &&
+		      rows[0].delta[NETMON_NFS_TCP_TX] == 100,
+	      "a row's NFS's TCP is no more than its TCP");
+	map.entries[10] = nfs(300, 300);
+	rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].delta[NETMON_NFS_TCP_TX] == 50,
+	      "and the rest follows");
+}
+
 void test_walk_restart()
 {
 	FakeMap map;
@@ -247,6 +278,7 @@ int main()
 	test_json_row();
 	test_move_nfs();
 	test_deltas();
+	test_torn_nfs();
 	test_walk_restart();
 	test_interval_seconds();
 	test_next_boundary();

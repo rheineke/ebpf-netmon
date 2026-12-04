@@ -55,7 +55,8 @@ inline std::optional<unsigned> sock_dport_offset(const btf *btf)
 }
 
 // The ports other than 2049 that NFS mounts in mountinfo (the format of
-// /proc/PID/mountinfo) name with port=, sorted, at most NETMON_NFS_PORTS.
+// /proc/PID/mountinfo) name with port=, sorted. netmon.bpf.c takes the
+// first NETMON_NFS_PORTS.
 inline std::vector<unsigned short> nfs_server_ports(std::istream &mountinfo)
 {
 	std::set<unsigned short> ports;
@@ -82,10 +83,21 @@ inline std::vector<unsigned short> nfs_server_ports(std::istream &mountinfo)
 				ports.insert(static_cast<unsigned short>(port));
 		}
 	}
-	std::vector<unsigned short> sorted(ports.begin(), ports.end());
-	if (sorted.size() > NETMON_NFS_PORTS)
-		sorted.resize(NETMON_NFS_PORTS);
-	return sorted;
+	return {ports.begin(), ports.end()};
+}
+
+// What netmon logs of ports, from nfs_server_ports(): those it tells apart,
+// and any past NETMON_NFS_PORTS, whose traffic counts twice.
+inline std::string nfs_ports_line(const std::vector<unsigned short> &ports)
+{
+	std::string line = "netmon: NFS servers' ports: 2049";
+	for (size_t i = 0; i < ports.size(); ++i) {
+		if (i == NETMON_NFS_PORTS)
+			line += "; not told apart, past " +
+				std::to_string(NETMON_NFS_PORTS) + ":";
+		line += " " + std::to_string(ports[i]);
+	}
+	return line + "\n";
 }
 
 // The running kernel's, or nullopt without BTF.
