@@ -660,7 +660,8 @@ public:
 
 	void update()
 	{
-		// pid 1's: the host's mounts, whatever namespace this runs in.
+		// pid 1's mounts: the host's under systemd, or in a container
+		// sharing the host's pid namespace (--pid=host).
 		std::ifstream mountinfo("/proc/1/mountinfo");
 		auto ports = nfs_server_ports(mountinfo);
 		if (ports == ports_)
@@ -670,11 +671,7 @@ public:
 				i < static_cast<int>(ports.size())
 					? htons(ports[i])
 					: 0;
-		std::string list;
-		for (unsigned short port : ports)
-			list += " " + std::to_string(port);
-		std::fprintf(stderr, "netmon: NFS servers' ports: 2049%s\n",
-			     list.c_str());
+		std::fputs(nfs_ports_line(ports).c_str(), stderr);
 		ports_ = std::move(ports);
 	}
 

@@ -95,8 +95,15 @@ void test_nfs_ports()
 		many << "50 25 0:50 / /m" << i
 		     << " rw - nfs4 s:/ rw,port=" << 3000 + i << "\n";
 	std::istringstream lots(many.str());
-	check(nfs_server_ports(lots).size() == NETMON_NFS_PORTS,
-	      "at most NETMON_NFS_PORTS");
+	auto all = nfs_server_ports(lots);
+	check(all.size() == NETMON_NFS_PORTS + 3, "all of them");
+	check(nfs_ports_line(ports) ==
+		      "netmon: NFS servers' ports: 2049 12049 20490\n",
+	      "logged");
+	std::string line = nfs_ports_line(all);
+	check(line.find(" 3007; not told apart, past 8: 3008 3009 3010\n") !=
+		      std::string::npos,
+	      "and those past NETMON_NFS_PORTS, which count twice");
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include <ctime>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "capture.h"
@@ -95,6 +96,17 @@ std::vector<Row> collect(NextKey next_key, Lookup lookup, Name name,
 			row.delta[i] = value.bytes[i] >= before
 					       ? value.bytes[i] - before
 					       : value.bytes[i];
+		}
+		// NFS's TCP is part of TCP, but the BPF program adds to the two
+		// apart, and a read can fall between: more NFS than TCP. Report
+		// no more than the TCP, and leave the rest for the next report.
+		for (auto [nfs, tcp] :
+		     {std::pair{NETMON_NFS_TCP_TX, NETMON_TCP_TX},
+		      std::pair{NETMON_NFS_TCP_RX, NETMON_TCP_RX}}) {
+			if (row.delta[nfs] <= row.delta[tcp])
+				continue;
+			cur[key].bytes[nfs] -= row.delta[nfs] - row.delta[tcp];
+			row.delta[nfs] = row.delta[tcp];
 		}
 		if (row.total() == 0)
 			continue;

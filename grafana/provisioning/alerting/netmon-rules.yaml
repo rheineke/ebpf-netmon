@@ -11,7 +11,9 @@ groups:
     rules:
       # One program (all its processes on a host) sending or receiving over
       # 10 MB/s, averaged over 5 minutes ending a minute ago, as the last
-      # minute may not be synced yet.
+      # minute may not be synced yet. Each byte once, as the dashboard's
+      # network panels count it: NFS file bytes for the program that asked,
+      # not the kernel threads that moved them.
       - uid: netmon-high-traffic
         title: Program moving over 10 MB/s
         condition: C
@@ -31,8 +33,9 @@ groups:
               queryType: table
               rawSql: |-
                 SELECT host, comm,
-                  greatest(sum((tcp_tx + udp_tx) * scale),
-                    sum((tcp_rx + udp_rx) * scale)) / 300 AS bytes_per_s
+                  greatest(sum((tcp_tx + udp_tx + ifNull(nfs_sent - nfs_moved_tx, 0)) * scale),
+                    sum((tcp_rx + udp_rx + ifNull(nfs_fetched - nfs_moved_rx, 0)) * scale))
+                    / 300 AS bytes_per_s
                 FROM netmon.traffic_live
                 WHERE ts >= now() - INTERVAL 6 MINUTE AND ts < now() - INTERVAL 1 MINUTE
                 GROUP BY host, comm

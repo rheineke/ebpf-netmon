@@ -613,25 +613,40 @@ def check_high_traffic(title, sql, limit):
     """The fixture has no rows in this rule's window, the last few minutes,
     so run its query over rows made for it: a subquery in the view's place.
     """
-    rows = [  # seconds ago, comm, bytes sent, bytes received
-        (180, "big", 2_000_000_000, 0),
-        (120, "big", 1_100_000_000, 5),  # 3.1 GB in 5 minutes: over 10 MB/s
-        (180, "small", 1_000_000, 2_000_000),  # 2 MB in: 6.7 kB/s
-        (30, "late", 9_000_000_000, 0),  # in the last minute, maybe not synced
-        (420, "early", 9_000_000_000, 0),  # before the window
+    # seconds ago, comm, bytes sent, received, NFS fetched (None: before
+    # nfs_fetched) and its moved share
+    rows = [
+        (180, "big", 2_000_000_000, 0, 0, 0),
+        (120, "big", 1_100_000_000, 5, 0, 0),  # 3.1 GB in 5 minutes: over 10 MB/s
+        (180, "small", 1_000_000, 2_000_000, None, None),  # 2 MB in: 6.7 kB/s
+        (30, "late", 9_000_000_000, 0, 0, 0),  # in the last minute, maybe not synced
+        (420, "early", 9_000_000_000, 0, 0, 0),  # before the window
+        # 4 GB read from an NFS server: the reader's, not the kernel thread's
+        (150, "reader", 0, 0, 4_000_000_000, 0),
+        (150, "kworker", 0, 4_100_000_000, 0, 4_000_000_000),
     ]
+
+    def nullable(n):
+        return f"CAST({'NULL' if n is None else n}, 'Nullable(Int64)')"
+
     fake = " UNION ALL ".join(
         f"SELECT now() - {ago} AS ts, 'pi-a' AS host, '{comm}' AS comm,"
         f" toInt64({tx}) AS tcp_tx, toInt64({rx}) AS tcp_rx,"
-        " toInt64(0) AS udp_tx, toInt64(0) AS udp_rx, 1.0 AS scale"
-        for ago, comm, tx, rx in rows
+        " toInt64(0) AS udp_tx, toInt64(0) AS udp_rx, 1.0 AS scale,"
+        f" {nullable(fetched)} AS nfs_fetched, {nullable(moved)} AS nfs_moved_rx,"
+        # Nothing written: 0, or null too in a row from before nfs_fetched.
+        f" {nullable(fetched and 0)} AS nfs_sent,"
+        f" {nullable(moved and 0)} AS nfs_moved_tx"
+        for ago, comm, tx, rx, fetched, moved in rows
     )
     view = "netmon.traffic_live"
     check_eq(f"{title}: reads {view} once", sql.count(view), 1)
     rates = {r["comm"]: r["bytes_per_s"] for r in query(sql.replace(view, f"({fake})"))}
-    check_eq(f"{title}: programs in its window", sorted(rates), ["big", "small"])
+    in_window = ["big", "kworker", "reader", "small"]
+    check_eq(f"{title}: programs in its window", sorted(rates), in_window)
     check_eq(f"{title}: rate", round(rates["big"]), round(3_100_000_000 / 300))
-    check_eq(f"{title}: fires", rates["big"] > limit >= rates["small"], True)
+    fires = sorted(comm for comm, rate in rates.items() if rate > limit)
+    check_eq(f"{title}: fires", fires, ["big", "reader"])
 
 
 def row_bytes(gen):
