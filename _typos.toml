@@ -3,3 +3,5 @@
 exportfs = "exportfs"
 # SMTP's greeting command, not a misspelling of "hello".
 HELO = "HELO"
+# net-snmp's -Ot (time ticks as numbers), not a misspelling.
+Ot = "Ot"

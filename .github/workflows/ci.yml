@@ -44,15 +44,18 @@ jobs:
           scripts/install_clickhouse.sh /var/lib/netmon-test/warehouse \
             /var/lib/netmon-test/raw
           .venv/bin/python tests/dashboard_test.py check /var/lib/netmon-test
-          # A re-run that can't see a table, as with the share down, fails
-          # but keeps the table, which works again when the folder is back.
+          # A re-run that can't see a table, as with the share down, fails,
+          # saying so, but keeps the table, which works again when the folder
+          # is back.
           tables=/var/lib/netmon-test/warehouse/netmon
           sudo mv $tables/interfaces $tables/interfaces.away
           if scripts/install_clickhouse.sh /var/lib/netmon-test/warehouse \
-            /var/lib/netmon-test/raw; then
+            /var/lib/netmon-test/raw 2>install.err; then
             echo "FAIL: installed without the interfaces table" >&2
             exit 1
           fi
+          grep -q "no netmon.interfaces table" install.err \
+            || { cat install.err >&2; exit 1; }
           sudo mv $tables/interfaces.away $tables/interfaces
           .venv/bin/python tests/dashboard_test.py check /var/lib/netmon-test
           # A folder in RAW that ClickHouse can't enter would fail every live
