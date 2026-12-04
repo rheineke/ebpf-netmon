@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -97,8 +98,8 @@ void test_deltas()
 	      "a counter that went backwards counts from zero");
 }
 
-// The BPF program adds a send to TCP_TX, then to NFS_TCP_TX: a read between
-// the two sees more NFS than TCP.
+// The BPF program adds a send to TCP_TX and to NFS_TCP_TX apart, and a read
+// can see one add but not the other.
 void test_torn_nfs()
 {
 	FakeMap map;
@@ -126,6 +127,17 @@ void test_torn_nfs()
 	rows = map.collect(prev);
 	check(rows.size() == 1 && rows[0].delta[NETMON_NFS_TCP_TX] == 50,
 	      "and the rest follows");
+	// The TCP add, not the NFS one, on a row whose TCP is all NFS: the
+	// next reports never have room for the rest, but it doesn't grow.
+	map.entries[10] = nfs(350, 300);
+	map.collect(prev);
+	unsigned long long nfs_tcp = 0;
+	for (unsigned long long sent = 400; sent <= 700; sent += 100) {
+		map.entries[10] = nfs(sent, sent);
+		rows = map.collect(prev);
+		nfs_tcp += rows[0].delta[NETMON_NFS_TCP_TX];
+	}
+	check(nfs_tcp == 350, "a message stays out of NFS's TCP, no more");
 }
 
 void test_walk_restart()
@@ -268,10 +280,11 @@ void test_move_nfs()
 		return r;
 	};
 	// rx: 1,000 wire bytes in kworkers, 300 in the caller; 650 file bytes.
-	// tx: 400 wire bytes, 1,000 file bytes (more than the wire's).
-	std::vector<Row> rows{row(100, 1000, 0, 0), row(300, 300, 1000, 0),
+	// tx: 400 wire bytes, 200 file bytes.
+	std::vector<Row> rows{row(100, 1000, 0, 0), row(300, 300, 200, 0),
 			      row(0, 0, 0, 650)};
-	move_nfs(rows, true, true);
+	NfsCarry carry;
+	move_nfs(rows, carry);
 	check(rows[0].nfs_moved_rx == 500 && rows[1].nfs_moved_rx == 150 &&
 		      rows[2].nfs_moved_rx == 0,
 	      "moved: each row's share of the file bytes, by its wire bytes");
@@ -282,16 +295,104 @@ void test_move_nfs()
 			 r.delta[NETMON_NFS_FETCHED];
 	}
 	check(before == after, "moving them counts each byte once");
-	check(rows[0].nfs_moved_tx == 100 && rows[1].nfs_moved_tx == 300,
-	      "no more than a row's wire bytes");
-	move_nfs(rows, false, false);
-	check(rows[0].nfs_moved_rx == 0 && rows[1].nfs_moved_tx == 0,
+	check(rows[0].nfs_moved_tx == 50 && rows[1].nfs_moved_tx == 150,
+	      "and the bytes sent, by their own");
+	check(carry.rx == 650 && carry.tx == 200,
+	      "the wire bytes left go to the next report");
+	std::vector<Row> over{row(100, 0, 1000, 0)};
+	NfsCarry none;
+	move_nfs(over, none);
+	check(over[0].nfs_moved_tx == 100, "no more than a row's wire bytes");
+	std::vector<Row> uncounted{row(100, 1000, 0, 0)};
+	NfsCarry no_files;
+	move_nfs(uncounted, no_files);
+	check(uncounted[0].nfs_moved_rx == 0 && uncounted[0].nfs_moved_tx == 0,
 	      "nothing when netmon isn't counting the file bytes");
 	std::vector<Row> big{row(0, 3'000'000'000'000ULL, 0, 0),
 			     row(0, 0, 0, 2'000'000'000'000ULL)};
-	move_nfs(big, true, true);
+	NfsCarry big_carry;
+	move_nfs(big, big_carry);
 	check(big[0].nfs_moved_rx == 2'000'000'000'000ULL,
 	      "big counts don't overflow");
+}
+
+// READs' replies in one report, their file bytes in later ones.
+void test_late_nfs()
+{
+	auto row = [](unsigned long long nfs_tcp_rx,
+		      unsigned long long fetched) {
+		Row r{};
+		r.delta[NETMON_TCP_RX] = nfs_tcp_rx;
+		r.delta[NETMON_NFS_TCP_RX] = nfs_tcp_rx;
+		r.delta[NETMON_NFS_FETCHED] = fetched;
+		return r;
+	};
+	auto sum = [](const std::vector<Row> &rows) {
+		unsigned long long s = 0;
+		for (const Row &r : rows)
+			s += r.delta[NETMON_TCP_RX] - r.nfs_moved_rx +
+			     r.delta[NETMON_NFS_FETCHED];
+		return s;
+	};
+	NfsCarry carry;
+	std::vector<Row> first{row(1000, 0), row(0, 400)};
+	move_nfs(first, carry);
+	// 400 of 500 file bytes came on the wire before; 100 came with this
+	// report's wire bytes.
+	std::vector<Row> second{row(100, 0), row(0, 200), row(0, 300)};
+	move_nfs(second, carry);
+	check(second[0].nfs_moved_rx == 100 && second[1].nfs_moved_rx == 160 &&
+		      second[2].nfs_moved_rx == 240,
+	      "late file bytes come out of the readers, by their share");
+	check(sum(first) + sum(second) == 1100, "each byte counts once");
+	check(carry.rx == 200, "the wire bytes still left stay for later");
+	std::vector<Row> third{row(0, 0), row(0, 150)};
+	move_nfs(third, carry);
+	check(third[1].nfs_moved_rx == 150 && carry.rx == 50,
+	      "in any later report");
+	std::vector<Row> fourth{row(0, 100)};
+	move_nfs(fourth, carry);
+	check(fourth[0].nfs_moved_rx == 50 && carry.rx == 0,
+	      "but no more than were left");
+	carry.rx = 1'000'000'000'000ULL;
+	std::vector<Row> big{row(0, 3'000'000'000'000ULL),
+			     row(0, 1'000'000'000'000ULL)};
+	move_nfs(big, carry);
+	check(big[0].nfs_moved_rx == 750'000'000'000ULL,
+	      "big late counts don't overflow");
+}
+
+// Sampling keeps some rows, with the shares moved over them all.
+void test_report_rows()
+{
+	std::vector<Row> rows;
+	for (unsigned int i = 0; i < 40; ++i) {
+		Row r{};
+		r.pid = i;
+		r.delta[NETMON_TCP_RX] = 1000 + 37ULL * i;
+		r.delta[NETMON_NFS_TCP_RX] = i % 2 ? 1000 + 37ULL * i : 0;
+		r.delta[NETMON_NFS_FETCHED] = i % 2 ? 0 : 300 + 11ULL * i;
+		r.delta[NETMON_NFS_TCP_TX] = i % 3 ? 0 : 50ULL * i;
+		r.delta[NETMON_TCP_TX] = 50ULL * i;
+		r.delta[NETMON_NFS_SENT] = i % 3 == 1 ? 20ULL * i : 0;
+		rows.push_back(r);
+	}
+	NfsCarry all_carry{.tx = 5000, .rx = 7000};
+	std::vector<Row> all = rows;
+	move_nfs(all, all_carry);
+	std::mt19937_64 rng(7);
+	NfsCarry carry{.tx = 5000, .rx = 7000};
+	auto kept = report_rows(rows, carry, 6, rng);
+	check(kept.size() == 6, "sampling keeps k rows");
+	bool same = true;
+	for (const Row &r : kept)
+		same = same && r.nfs_moved_rx == all[r.pid].nfs_moved_rx &&
+		       r.nfs_moved_tx == all[r.pid].nfs_moved_tx;
+	check(same, "each kept row's shares are those over all rows");
+	check(carry.rx == all_carry.rx && carry.tx == all_carry.tx,
+	      "and so is the rest left");
+	auto unsampled = report_rows(rows, carry, 0, rng);
+	check(unsampled.size() == rows.size(), "k = 0 keeps every row");
 }
 
 }  // namespace
@@ -301,6 +402,8 @@ int main()
 	test_json_row();
 	test_merge_cpus();
 	test_move_nfs();
+	test_late_nfs();
+	test_report_rows();
 	test_deltas();
 	test_torn_nfs();
 	test_walk_restart();
