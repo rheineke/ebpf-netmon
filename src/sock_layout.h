@@ -1,13 +1,22 @@
-// Where struct sock_common keeps a socket's remote port, which netmon.bpf.c
-// reads to tell the NFS client's own traffic apart. From the kernel's BTF
-// when it has any; a Raspberry Pi kernel has none, and netmon.bpf.c then
-// takes byte 12, where skc_dport has been since 2010.
+// What netmon.bpf.c needs to tell the NFS client's own traffic apart: where
+// struct sock_common keeps a socket's remote port, from the kernel's BTF
+// when it has any (a Raspberry Pi kernel has none, and netmon.bpf.c then
+// takes byte 12, where skc_dport has been since 2010), and the NFS servers'
+// ports besides 2049 that mounts name.
 #pragma once
 
 #include <bpf/btf.h>
 
+#include <cstdlib>
 #include <cstring>
+#include <istream>
 #include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "netmon.h"
 
 // The byte offset of member name in the struct or union id, searching
 // anonymous structs and unions in it, as skc_dport sits in one.
@@ -43,6 +52,40 @@ inline std::optional<unsigned> sock_dport_offset(const btf *btf)
 	if (id <= 0)
 		return std::nullopt;
 	return member_offset(btf, id, "skc_dport");
+}
+
+// The ports other than 2049 that NFS mounts in mountinfo (the format of
+// /proc/PID/mountinfo) name with port=, sorted, at most NETMON_NFS_PORTS.
+inline std::vector<unsigned short> nfs_server_ports(std::istream &mountinfo)
+{
+	std::set<unsigned short> ports;
+	std::string line;
+	while (std::getline(mountinfo, line)) {
+		// Mount ID ... - type source super-options; spaces in names
+		// are escaped (\040).
+		auto dash = line.find(" - ");
+		if (dash == std::string::npos)
+			continue;
+		std::istringstream fields(line.substr(dash + 3));
+		std::string type, source, options;
+		if (!(fields >> type >> source >> options) ||
+		    (type != "nfs" && type != "nfs4"))
+			continue;
+		std::istringstream list(options);
+		std::string option;
+		while (std::getline(list, option, ',')) {
+			if (option.rfind("port=", 0) != 0)
+				continue;
+			unsigned long port =
+				std::strtoul(option.c_str() + 5, nullptr, 10);
+			if (port && port != 2049 && port <= 65535)
+				ports.insert(static_cast<unsigned short>(port));
+		}
+	}
+	std::vector<unsigned short> sorted(ports.begin(), ports.end());
+	if (sorted.size() > NETMON_NFS_PORTS)
+		sorted.resize(NETMON_NFS_PORTS);
+	return sorted;
 }
 
 // The running kernel's, or nullopt without BTF.

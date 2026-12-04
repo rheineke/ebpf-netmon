@@ -173,21 +173,71 @@ void test_json_row()
 	r.delta[NETMON_TCP_TX] = 300;
 	r.delta[NETMON_NFS_TCP_TX] = 200;
 	r.delta[NETMON_NFS_TCP_RX] = 9;
+	r.nfs_moved_tx = 150;
+	r.nfs_moved_rx = 5;
 	r.scale = 1;
-	std::string with = json_row(1792666260, "pi", 10, r, true);
-	std::string without = json_row(1792666260, "pi", 10, r, false);
+	std::string with = json_row(1792666260, "pi", 10, r, true, true);
+	std::string without = json_row(1792666260, "pi", 10, r, true, false);
+	std::string no_fetched = json_row(1792666260, "pi", 10, r, false, true);
 	check(with.find("\"nfs_fetched\":7,\"nfs_sent\":1234,"
-			"\"nfs_tcp_tx\":200,\"nfs_tcp_rx\":9,\"scale\":1}") !=
-		      std::string::npos,
+			"\"nfs_tcp_tx\":200,\"nfs_tcp_rx\":9,"
+			"\"nfs_moved_tx\":150,\"nfs_moved_rx\":5,"
+			"\"scale\":1}") != std::string::npos,
 	      "a row has nfs_sent when netmon counts it, and NFS's TCP");
 	check(without.find("nfs_sent") == std::string::npos &&
-		      without.find("\"nfs_fetched\":7,\"nfs_tcp_tx\":200,"
-				   "\"nfs_tcp_rx\":9,\"scale\":1}") !=
+		      without.find("\"nfs_fetched\":7,\"nfs_tcp_tx\":200,") !=
 			      std::string::npos,
 	      "and leaves it out, for null, when it doesn't");
+	check(no_fetched.find("nfs_fetched") == std::string::npos &&
+		      no_fetched.find("\"nfs_write\":0,\"nfs_sent\":1234,") !=
+			      std::string::npos,
+	      "and nfs_fetched too");
 	// NFS's TCP is in TCP already: a row's weight counts it once.
 	check(r.total() == 1234 + 7 + 300,
 	      "a row's total leaves out NFS's TCP");
+}
+
+// A report: kworkers received NFS replies, a reader fetched part of them as
+// file bytes, and a caller sent its own requests.
+void test_move_nfs()
+{
+	auto row = [](unsigned long long nfs_tcp_tx,
+		      unsigned long long nfs_tcp_rx, unsigned long long sent,
+		      unsigned long long fetched) {
+		Row r{};
+		r.delta[NETMON_TCP_TX] = nfs_tcp_tx + 1000;
+		r.delta[NETMON_TCP_RX] = nfs_tcp_rx + 1000;
+		r.delta[NETMON_NFS_TCP_TX] = nfs_tcp_tx;
+		r.delta[NETMON_NFS_TCP_RX] = nfs_tcp_rx;
+		r.delta[NETMON_NFS_SENT] = sent;
+		r.delta[NETMON_NFS_FETCHED] = fetched;
+		return r;
+	};
+	// rx: 1,000 wire bytes in kworkers, 300 in the caller; 650 file bytes.
+	// tx: 400 wire bytes, 1,000 file bytes (more than the wire's).
+	std::vector<Row> rows{row(100, 1000, 0, 0), row(300, 300, 1000, 0),
+			      row(0, 0, 0, 650)};
+	move_nfs(rows, true, true);
+	check(rows[0].nfs_moved_rx == 500 && rows[1].nfs_moved_rx == 150 &&
+		      rows[2].nfs_moved_rx == 0,
+	      "moved: each row's share of the file bytes, by its wire bytes");
+	unsigned long long before = 0, after = 0;
+	for (const Row &r : rows) {
+		before += r.delta[NETMON_TCP_RX];
+		after += r.delta[NETMON_TCP_RX] - r.nfs_moved_rx +
+			 r.delta[NETMON_NFS_FETCHED];
+	}
+	check(before == after, "moving them counts each byte once");
+	check(rows[0].nfs_moved_tx == 100 && rows[1].nfs_moved_tx == 300,
+	      "no more than a row's wire bytes");
+	move_nfs(rows, false, false);
+	check(rows[0].nfs_moved_rx == 0 && rows[1].nfs_moved_tx == 0,
+	      "nothing when netmon isn't counting the file bytes");
+	std::vector<Row> big{row(0, 3'000'000'000'000ULL, 0, 0),
+			     row(0, 0, 0, 2'000'000'000'000ULL)};
+	move_nfs(big, true, true);
+	check(big[0].nfs_moved_rx == 2'000'000'000'000ULL,
+	      "big counts don't overflow");
 }
 
 }  // namespace
@@ -195,6 +245,7 @@ void test_json_row()
 int main()
 {
 	test_json_row();
+	test_move_nfs();
 	test_deltas();
 	test_walk_restart();
 	test_interval_seconds();

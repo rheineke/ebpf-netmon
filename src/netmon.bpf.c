@@ -38,16 +38,14 @@ struct {
 } traffic SEC(".maps");
 
 /*
- * Adds bytes to process tgid's counter. A new entry is named uid and comm.
+ * Process tgid's counters, or NULL. A new entry is named uid and comm.
  * With refresh, so is an existing one: the owner as of now, as the process
  * may have dropped privileges, or be a new one that reused an exited one's
  * pid. Without it, from a kernel thread, the names saved earlier don't
  * replace newer ones.
  */
-static __always_inline int add_bytes(__u32 tgid, __u32 uid,
-				     const char comm[NETMON_COMM_LEN],
-				     enum netmon_counter counter, long bytes,
-				     int refresh)
+static __always_inline struct netmon_traffic *
+row_of(__u32 tgid, __u32 uid, const char comm[NETMON_COMM_LEN], int refresh)
 {
 	struct netmon_traffic *t = bpf_map_lookup_elem(&traffic, &tgid);
 	if (!t) {
@@ -55,15 +53,34 @@ static __always_inline int add_bytes(__u32 tgid, __u32 uid,
 		init.uid = uid;
 		__builtin_memcpy(init.comm, comm, sizeof(init.comm));
 		bpf_map_update_elem(&traffic, &tgid, &init, BPF_NOEXIST);
-		t = bpf_map_lookup_elem(&traffic, &tgid);
-		if (!t)
-			return 0;
-	} else if (refresh) {
+		return bpf_map_lookup_elem(&traffic, &tgid);
+	}
+	if (refresh) {
 		t->uid = uid;
 		__builtin_memcpy(t->comm, comm, sizeof(t->comm));
 	}
-	__sync_fetch_and_add(&t->bytes[counter], bytes);
+	return t;
+}
+
+/* Adds bytes to process tgid's counter, as row_of() names it. */
+static __always_inline int add_bytes(__u32 tgid, __u32 uid,
+				     const char comm[NETMON_COMM_LEN],
+				     enum netmon_counter counter, long bytes,
+				     int refresh)
+{
+	struct netmon_traffic *t = row_of(tgid, uid, comm, refresh);
+	if (t)
+		__sync_fetch_and_add(&t->bytes[counter], bytes);
 	return 0;
+}
+
+/* The counters of the process running now, or NULL. */
+static __always_inline struct netmon_traffic *current_row(void)
+{
+	char comm[NETMON_COMM_LEN];
+	bpf_get_current_comm(comm, sizeof(comm));
+	return row_of(bpf_get_current_pid_tgid() >> 32,
+		      (__u32)bpf_get_current_uid_gid(), comm, 1);
 }
 
 /* Charges bytes to the process running now. */
@@ -72,11 +89,10 @@ static __always_inline int account(enum netmon_counter counter, long bytes)
 	if (bytes <= 0)
 		return 0;
 
-	char comm[NETMON_COMM_LEN];
-	bpf_get_current_comm(comm, sizeof(comm));
-	return add_bytes(bpf_get_current_pid_tgid() >> 32,
-			 (__u32)bpf_get_current_uid_gid(), comm, counter, bytes,
-			 1);
+	struct netmon_traffic *t = current_row();
+	if (t)
+		__sync_fetch_and_add(&t->bytes[counter], bytes);
+	return 0;
 }
 
 /*
@@ -87,15 +103,27 @@ static __always_inline int account(enum netmon_counter counter, long bytes)
 const volatile __u32 sk_dport_offset = 12;
 #define NFS_PORT 2049
 
-/* Whether sk is connected to port 2049, an NFS server's. */
+/*
+ * Other ports the NFS mounts name (port=), in network byte order, 0 for
+ * none: netmon.cpp writes them as mounts come and go.
+ */
+__u16 nfs_ports[NETMON_NFS_PORTS];
+
+/* Whether sk is connected to an NFS server's port. */
 static __always_inline int to_nfs_server(unsigned long long sk)
 {
 	__u16 dport = 0;
 
 	if (bpf_probe_read_kernel(&dport, sizeof(dport),
-				  (const void *)(sk + sk_dport_offset)))
+				  (const void *)(sk + sk_dport_offset)) ||
+	    !dport)
 		return 0;
-	return dport == bpf_htons(NFS_PORT);
+	if (dport == bpf_htons(NFS_PORT))
+		return 1;
+	for (int i = 0; i < NETMON_NFS_PORTS; ++i)
+		if (dport == nfs_ports[i])
+			return 1;
+	return 0;
 }
 
 static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
@@ -110,16 +138,20 @@ static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 	 * itself, without sock_sendmsg(), so its bytes count once, here.
 	 */
 	if (m->protocol == IPPROTO_TCP || m->protocol == IPPROTO_MPTCP) {
-		account(tcp, m->ret);
+		if (m->ret <= 0)
+			return 0;
+		struct netmon_traffic *t = current_row();
+		if (!t)
+			return 0;
+		__sync_fetch_and_add(&t->bytes[tcp], m->ret);
 		/*
 		 * The NFS client's own requests and replies, mostly sent and
-		 * received by kernel threads: counted again apart, as
-		 * NFS_SENT and NFS_FETCHED charge their file bytes to the
-		 * processes that asked for them.
+		 * received by kernel threads: counted again apart, in the same
+		 * row, as NFS_SENT and NFS_FETCHED charge their file bytes to
+		 * the processes that asked for them.
 		 */
-		if (m->protocol == IPPROTO_TCP && m->ret > 0 &&
-		    to_nfs_server(m->sk))
-			account(nfs_tcp, m->ret);
+		if (m->protocol == IPPROTO_TCP && to_nfs_server(m->sk))
+			__sync_fetch_and_add(&t->bytes[nfs_tcp], m->ret);
 		return 0;
 	}
 	if (m->protocol == IPPROTO_UDP || m->protocol == IPPROTO_UDPLITE)
