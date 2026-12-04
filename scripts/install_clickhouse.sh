@@ -125,6 +125,11 @@ else
   # hasn't made it yet) keeps its old definition and works again later.
   clickhouse-client -q 'CREATE DATABASE IF NOT EXISTS netmon_lake'
   for table in traffic interfaces router; do
+    if ! sudo test -d "$warehouse/netmon/$table/metadata"; then
+      echo "no netmon.$table table in $warehouse (is the share up?):" \
+        "run scripts/install_converter.sh first" >&2
+      exit 1
+    fi
     clickhouse-client -q "
       CREATE OR REPLACE TABLE netmon_lake.\`netmon.$table\`
       ENGINE = IcebergLocal('$warehouse/netmon/$table')"

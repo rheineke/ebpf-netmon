@@ -20,7 +20,7 @@ restarted, with the router, so it counts from zero. The interfaces are
 looked up again every few minutes, so one added later appears, and at once
 if an index names another interface; rows go by name, so no read is lost.
 A row after missed reads holds their bytes too, with interval_s saying how
-long it covers.
+long it covers: after a restart, no longer than the router has been up.
 
 SNMP goes through net-snmp's snmpwalk and snmpget, which take the version,
 user and passwords from snmp.conf in $SNMPCONFPATH
@@ -41,6 +41,9 @@ from pathlib import Path
 import click
 
 SYS_NAME = "1.3.6.1.2.1.1.5.0"
+# hrSystemUptime, the router's, then sysUpTime, its agent's: hundredths of
+# a second.
+UPTIMES = ("1.3.6.1.2.1.25.1.1.0", "1.3.6.1.2.1.1.3.0")
 IFX = "1.3.6.1.2.1.31.1.1.1"  # ifXTable's columns: .1 is ifName
 # Octets, then unicast, multicast and broadcast packets, in and out.
 IN, OUT = (6, 7, 8, 9), (10, 11, 12, 13)
@@ -92,8 +95,9 @@ def decode(value):
 def snmp(command, router, oids):
     """Runs snmpget or snmpwalk on router; returns parse()'s {oid: value}."""
     # -Oe: enumerations as numbers, whichever MIBs are loaded. -Ox: strings
-    # in hex, which parse() decodes.
-    args = [command, "-On", "-Oq", "-Oe", "-Ox", "-t", "2", "-r", "1", router, *oids]
+    # in hex, which parse() decodes. -Ot: time ticks as numbers.
+    args = [command, "-On", "-Oq", "-Oe", "-Ox", "-Ot", "-t", "2", "-r", "1"]
+    args += [router, *oids]
     try:
         out = subprocess.run(args, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired as e:
@@ -152,6 +156,32 @@ def read(router, ports, run=snmp):
                 sum(count[c] or 0 for c in OUT[1:]),
             )
     return counters
+
+
+def uptime(router, run=snmp):
+    """Seconds since the router started, or its agent, or None if it says
+    neither."""
+    values = run("snmpget", router, list(UPTIMES))
+    for oid in UPTIMES:
+        if (ticks := number(values.get(oid, ""))) is not None:
+            return ticks / 100
+    return None
+
+
+def restarted(cur, prev):
+    """The interfaces with a counter below its last value: the router, or
+    the interface, started again."""
+    return {
+        name
+        for name, now in cur.items()
+        if (before := prev.get(name)) is not None
+        and any(
+            n < b
+            for n, b in zip(
+                dataclasses.astuple(now), dataclasses.astuple(before), strict=True
+            )
+        )
+    }
 
 
 def deltas(cur, prev):
@@ -225,6 +255,7 @@ class Poller:
         self.name, self.ports, self.found = router, {}, None
         self.prev, self.last = {}, None  # the last read, and when
         self.uncounted = set()  # interfaces without octet counts, told once
+        self.unmatched = set()  # --ports no interface has, told once
 
     def look_up(self, t):
         name, ports = discover(self.router, self.pattern, self.run)
@@ -234,7 +265,11 @@ class Poller:
                 for p in sorted(ports.values())
             )
             log(f"reading {name} at {self.router}: {listed or 'no interfaces'}")
+        unmatched = self.devices.keys() - set(ports.values())
+        if unmatched and unmatched != self.unmatched:
+            log(f"{name} has no interface {', '.join(sorted(unmatched))} to read")
         self.name, self.ports, self.found = name, ports, t
+        self.unmatched = unmatched
 
     def poll(self):
         """Reads once; returns the rows written. Raises SnmpError, keeping
@@ -258,12 +293,25 @@ class Poller:
         ts = int(self.now())
         interval = max(1, round(t - self.last)) if self.last is not None else 0
         moved = deltas(cur, self.prev)
+        intervals = dict.fromkeys(moved, interval)
+        if again := restarted(cur, self.prev) & moved.keys():
+            # Its counts are since it started, which may be well after the
+            # last read, as when the router restarts.
+            if (up := uptime(self.router, self.run)) is not None:
+                for port in again:
+                    intervals[port] = max(1, min(interval, round(up)))
         self.prev, self.last = cur, t
         if not moved:
             return 0
         lines = [
             row_json(
-                ts, self.host, interval, self.name, port, self.devices.get(port), c
+                ts,
+                self.host,
+                intervals[port],
+                self.name,
+                port,
+                self.devices.get(port),
+                c,
             )
             for port, c in sorted(moved.items())
         ]

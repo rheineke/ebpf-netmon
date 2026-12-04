@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -462,6 +463,7 @@ def check(test_dir):
             check_eq(f"{title}: pids", {r["pids"] for r in rows}, {1})
     check_bucket_rates(dash)
     check_router_heatmap(dash)
+    check_live_edge(dash)
     check_top10(dash)
     check_alerts()
     check_pruned()
@@ -751,19 +753,21 @@ def check_router_heatmap(dash):
     """The router heatmap over a steady hour: pi-a's processes receive and
     send 200 B/s, 50 of it over loopback, and its port carries the other
     150, with headers, as each of ROUTER_STEADY's agents counts it. Every
-    whole minute is 100%."""
+    fifth minute nothing moves over loopback, and netmon writes no row for
+    it. Every whole minute is 100%, at any bucket width."""
     start = int(START.timestamp())
+    quiet = "intDiv(10 * (i + 1), 60) % 5 = 2"  # minutes without loopback
     steady = (
         f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
-        " 'pi-a' AS host, 1.0 AS scale,"
-        + ", ".join(f"toInt64(1000) AS {c}" for c in ("tcp_rx", "udp_rx", "tcp_tx"))
-        + ", toInt64(1000) AS udp_tx FROM (SELECT arrayJoin(range(360)) AS i)"
+        f" 'pi-a' AS host, 1.0 AS scale, toInt64(if({quiet}, 750, 1000)) AS tcp_rx,"
+        " tcp_rx AS udp_rx, tcp_rx AS tcp_tx, tcp_rx AS udp_tx"
+        " FROM (SELECT arrayJoin(range(360)) AS i)"
     )
     loopback = (
         f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
         " 'pi-a' AS host, 'lo' AS interface, toInt64(66 * 2 + 500) AS rx_bytes,"
         " toInt64(2) AS rx_packets, rx_bytes AS tx_bytes, rx_packets AS tx_packets"
-        " FROM (SELECT arrayJoin(range(360)) AS i)"
+        f" FROM (SELECT arrayJoin(range(360)) AS i) WHERE NOT {quiet}"
     )
     (panel,) = (
         p
@@ -782,14 +786,73 @@ def check_router_heatmap(dash):
             " FROM (SELECT ts, router, port, device, interval_s, rx_bytes AS b"
             f" FROM ({rows(start)}))"
         )
-        cells = {}
-        for r in query(sql.replace("netmon.router_live", f"({port})"), 60):
-            cells.setdefault(r["row"], []).append(round(r["accounted"], 9))
-        check_eq(
-            f"{panel['title']}, {name}: 100% each whole minute",
-            {row: set(v[1:-1]) for row, v in cells.items()},
-            {"pi-a received": {1.0}, "pi-a sent": {1.0}},
+        for interval in (10, 15, 60):
+            cells = {}
+            for r in query(sql.replace("netmon.router_live", f"({port})"), interval):
+                cells.setdefault(r["row"], []).append(round(r["accounted"], 9))
+            # 61 minutes: the hour's, and the one its last read starts.
+            check_eq(
+                f"{panel['title']}, {name}, at {interval} s: 100% each whole minute",
+                {row: (len(v), set(v[1:-1])) for row, v in cells.items()},
+                {"pi-a received": (61, {1.0}), "pi-a sent": (61, {1.0})},
+            )
+
+
+def check_live_edge(dash):
+    """The router panels at the live edge, with rows every 10 s up to now:
+    the newest bucket, which the router's rows or netmon's may have only
+    part of, waits until both have it all, so no cell is partial, even with
+    netmon's rows a minute behind the router's. 100% each minute, and one
+    rate for the port."""
+    now = int(time.time()) // 10 * 10
+    base = (now - 1800) // 60 * 60
+
+    def rows(end):  # every 10 s from base to end
+        return (
+            f"FROM (SELECT toDateTime64({base} + 10 * i, 6, 'UTC') AS ts, i"
+            " FROM (SELECT arrayJoin(range(200)) AS i))"
+            f" WHERE ts <= toDateTime({end})"
         )
+
+    for lag in (0, 60):
+        steady = (
+            "SELECT ts, 'pi-a' AS host, 1.0 AS scale, toInt64(1000) AS tcp_rx,"
+            f" tcp_rx AS udp_rx, tcp_rx AS tcp_tx, tcp_rx AS udp_tx {rows(now - lag)}"
+        )
+        loopback = (
+            "SELECT ts, 'pi-a' AS host, 'lo' AS interface,"
+            " toInt64(66 * 2 + 500) AS rx_bytes, toInt64(2) AS rx_packets,"
+            f" rx_bytes AS tx_bytes, rx_packets AS tx_packets {rows(now - lag)}"
+        )
+        port = (
+            "SELECT ts, 'r' AS router, 'eth1' AS port,"
+            " CAST('pi-a', 'Nullable(String)') AS device, toInt32(10) AS interval_s,"
+            " toInt64(1500 + 70 * 15) AS rx_bytes, toInt64(15) AS rx_packets,"
+            f" rx_bytes AS tx_bytes, rx_packets AS tx_packets {rows(now)}"
+        )
+        for panel in dash["panels"]:
+            sql = panel["targets"][0]["rawSql"]
+            if "netmon.router_live" not in sql:
+                continue
+            sql = sql.replace("netmon.traffic_live", f"({steady})")
+            sql = sql.replace("netmon.interfaces_live", f"({loopback})")
+            sql = sql.replace("netmon.router_live", f"({port})")
+            sql = re.sub(
+                r"\$__timeFilter\((\w+)\)",
+                rf"\1 >= toDateTime({base}) AND \1 <= toDateTime({now + 5})",
+                sql,
+            )
+            got = query(sql, 30)
+            title = f"{panel['title']}, netmon {lag} s behind"
+            step = 60 if panel["type"] == "heatmap" else 30
+            last = max(dt.datetime.fromisoformat(r["time"]) for r in got)
+            last = int(last.replace(tzinfo=dt.UTC).timestamp())
+            check_eq(
+                f"{title}: no newest partial bucket", last + step <= now + 10, True
+            )
+            values = {r.get("accounted", r.get("bytes_per_s")) for r in got}
+            want = {1.0} if panel["type"] == "heatmap" else {(1500 + 70 * 15) / 10}
+            check_eq(f"{title}: every bucket whole", values, want)
 
 
 def check_alerts():
