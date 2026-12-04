@@ -43,16 +43,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HOURS, ROWS = 4, 6  # per host, rows per hour
-COUNTERS = {"tcp_tx": 1, "tcp_rx": 2, "udp_tx": 3, "udp_rx": 4, "nfs_read": 5}
+COUNTERS = {"tcp_tx": 3, "tcp_rx": 4, "udp_tx": 1, "udp_rx": 2, "nfs_read": 5}
 COUNTERS["nfs_write"] = 6
 COUNTERS["nfs_fetched"] = 7  # but in OLD_HOURS
 COUNTERS["nfs_sent"] = 8  # nor this
-# NFS's own TCP, part of tcp_tx and tcp_rx; nor these.
-COUNTERS["nfs_tcp_tx"] = 1
-COUNTERS["nfs_tcp_rx"] = 2
+# NFS's own TCP, part of tcp_tx and tcp_rx, and the share of it that the
+# file bytes stand for; nor these, nor in MID_HOURS.
+COUNTERS["nfs_tcp_tx"] = 2
+COUNTERS["nfs_tcp_rx"] = 3
+COUNTERS["nfs_moved_tx"] = 1
+COUNTERS["nfs_moved_rx"] = 2
 # Hours a netmon before nfs_fetched and nfs_sent wrote: one loaded into the
 # table before it had the columns (load), one raw only until convert.
 OLD_HOURS = {("pi-b", 0), ("pi-b", HOURS - 1)}
+# And hours one with them, but before nfs_tcp_tx and nfs_moved_tx, wrote.
+MID_HOURS = {("pi-a", 0), ("pi-a", HOURS - 1)}
 IFACE_COUNTERS = ("rx_bytes", "rx_packets", "tx_bytes", "tx_packets")
 SCALE = 2.0
 # Each report's interface rows: (interface, rx_bytes, rx_packets, tx_bytes,
@@ -163,6 +168,9 @@ def load(test_dir):
                     row |= COUNTERS
                     if (host, h) in OLD_HOURS:
                         for name in LATER:
+                            del row[name]
+                    if (host, h) in MID_HOURS:
+                        for name in LATER[2:]:
                             del row[name]
                     f.write(json.dumps(row) + "\n")
             with open(path.with_name(f"{hour:%H}.interfaces.jsonl"), "w") as f:
@@ -352,7 +360,11 @@ def check(test_dir):
     check_eq("rows without nfs_sent, live", int(query(nulls)[0]["n"]), 2 * ROWS)
     nulls = "SELECT countIf(nfs_tcp_tx IS NULL AND nfs_tcp_rx IS NULL) AS n"
     nulls += " FROM netmon.traffic_live"
-    check_eq("rows without NFS's TCP, live", int(query(nulls)[0]["n"]), 2 * ROWS)
+    without = (len(OLD_HOURS) + len(MID_HOURS)) * ROWS
+    without += old  # old_hour's copy of pi-a's first hour, in MID_HOURS
+    check_eq("rows without NFS's TCP, live", int(query(nulls)[0]["n"]), without)
+    nulls = nulls.replace("nfs_tcp", "nfs_moved")
+    check_eq("rows without NFS moved, live", int(query(nulls)[0]["n"]), without)
     # Through the REST catalog, or else the newest metadata file.
     if CATALOG:
         sql = "SELECT engine FROM system.databases WHERE name = 'netmon_lake'"
@@ -427,24 +439,25 @@ def check(test_dir):
                 check_eq(f"{title}: bytes", round(total), moved)
                 check_eq(f"{title}: buckets", len({r["time"] for r in rows}), HOURS)
                 continue
-            # Each row's bytes from a netmon with the later counters, and
-            # from one before them (OLD_HOURS): each byte once in the first,
-            # NFS's TCP where it was moved in the second.
-            c = COUNTERS
-            sent = c["tcp_tx"] + c["udp_tx"] + c["nfs_sent"] - c["nfs_tcp_tx"]
-            received = c["tcp_rx"] + c["udp_rx"] + c["nfs_fetched"] - c["nfs_tcp_rx"]
-            new, old = {
-                "Network by process (top 10)": (sent + received, 10),
-                "Sent by process": (sent, 4),
-                "Received by process": (received, 6),
-                "NFS read by process": (5, 5),
-                "NFS written by process": (6, 6),
-                "NFS fetched by process": (7, 0),
-                "NFS sent by process": (8, 0),
-                "Network by user id": (sent + received, 10),
+            # Each row's bytes from a netmon with every counter, from one
+            # before nfs_moved_tx (MID_HOURS) and from one before nfs_fetched
+            # (OLD_HOURS): each byte once in the first, NFS where it was
+            # moved in the others.
+            sent, received = row_bytes("new")
+            new, mid, old = {
+                "Network by process (top 10)": (sent + received, 10, 10),
+                "Sent by process": (sent, 4, 4),
+                "Received by process": (received, 6, 6),
+                "NFS read by process": (5, 5, 5),
+                "NFS written by process": (6, 6, 6),
+                "NFS fetched by process": (7, 7, 0),
+                "NFS sent by process": (8, 8, 0),
+                "Network by user id": (sent + received, 10, 10),
             }[title]
             old_rows = len(OLD_HOURS) * ROWS * SCALE
-            want = new * (2 * per_host - old_rows) + old * old_rows
+            mid_rows = len(MID_HOURS) * ROWS * SCALE
+            want = new * (2 * per_host - old_rows - mid_rows)
+            want += mid * mid_rows + old * old_rows
             check_eq(f"{title}: bytes", round(total), want)
             check_eq(f"{title}: buckets", len({r["time"] for r in rows}), HOURS)
         elif panel["type"] == "heatmap":
@@ -460,7 +473,7 @@ def check(test_dir):
             check_eq(f"{title}: buckets", len({r["time"] for r in rows}), HOURS)
         elif title == "Totals in range":
             got = {k: round(float(v)) for k, v in rows[0].items()}
-            check_eq(title, got["TCP received"], 2 * 2 * per_host)
+            check_eq(title, got["TCP received"], COUNTERS["tcp_rx"] * 2 * per_host)
             check_eq(f"{title}: NFS written", got["NFS written"], 6 * 2 * per_host)
             fetched = 7 * (2 * per_host - len(OLD_HOURS) * ROWS * SCALE)
             check_eq(f"{title}: NFS fetched", got["NFS fetched"], fetched)
@@ -468,10 +481,20 @@ def check(test_dir):
         else:
             check_eq(f"{title}: rows", len(rows), 4)  # 2 hosts x 2 comms
             check_eq(f"{title}: pids", {r["pids"] for r in rows}, {1})
+            # Each comm has half of each hour's rows.
+            want = [0, 0]
+            for host, h in ((host, h) for host in INTERFACES for h in range(HOURS)):
+                if host == "pi-a":
+                    gen = "mid" if (host, h) in MID_HOURS else "new"
+                    for i, n in enumerate(row_bytes(gen)):
+                        want[i] += n * ROWS // 2 * SCALE
+            got = {(r["host"], r["comm"]): (r["sent"], r["received"]) for r in rows}
+            check_eq(f"{title}: pi-a's bytes", got["pi-a", "proc0"], tuple(want))
     check_bucket_rates(dash)
     check_router_heatmap(dash)
     check_live_edge(dash)
     check_top10(dash)
+    check_top_table(dash)
     check_alerts()
     check_pruned()
     check_locked_down(test_dir)
@@ -611,6 +634,70 @@ def check_high_traffic(title, sql, limit):
     check_eq(f"{title}: fires", rates["big"] > limit >= rates["small"], True)
 
 
+def row_bytes(gen):
+    """A fixture row's bytes (sent, received), each once: from a netmon with
+    every counter ("new"), or one before nfs_moved_tx ("mid"), whose NFS
+    counts where it was moved, as before nfs_fetched."""
+    c = COUNTERS
+    if gen != "new":
+        return c["tcp_tx"] + c["udp_tx"], c["tcp_rx"] + c["udp_rx"]
+    return (
+        c["tcp_tx"] + c["udp_tx"] + c["nfs_sent"] - c["nfs_moved_tx"],
+        c["tcp_rx"] + c["udp_rx"] + c["nfs_fetched"] - c["nfs_moved_rx"],
+    )
+
+
+def check_top_table(dash):
+    """The top processes table counts each byte once and ranks by it: file
+    bytes for the processes that asked, off the kernel threads that moved
+    them, and reads from the page cache, which moved nothing, besides."""
+    (panel,) = (p for p in dash["panels"] if p["title"] == "Top processes in range")
+    sql = panel["targets"][0]["rawSql"]
+    view = "netmon.traffic_live"
+    check_eq("top processes: reads the live view once", sql.count(view), 1)
+    # (comm, tcp_rx, nfs_read, nfs_fetched, nfs_moved_rx, nfs_write, nfs_sent)
+    rows = [
+        ("cache", 0, 2000, 0, 0, 0, 0),  # read from the page cache
+        ("browser", 1500, 0, 0, 0, 0, 0),
+        ("writer", 0, 0, 0, 0, 1200, 1200),  # wrote to the server
+        ("player", 0, 1000, 1000, 0, 0, 0),  # read from the server
+        ("before", 0, 900, 900, None, 0, 0),  # a netmon before nfs_moved_tx
+        ("kworker", 1100, 0, 0, 1000, 0, 0),  # moved the player's reads
+    ]
+    start = int(START.timestamp()) + 600
+
+    def nullable(n):
+        return f"CAST({'NULL' if n is None else n}, 'Nullable(Int64)')"
+
+    fake = " UNION ALL ".join(
+        f"SELECT toDateTime64({start}, 6, 'UTC') AS ts, 'pi-a' AS host,"
+        f" '{comm}' AS comm, toInt64({pid}) AS pid, 1.0 AS scale,"
+        f" toInt64(0) AS tcp_tx, toInt64({rx}) AS tcp_rx, toInt64(0) AS udp_tx,"
+        f" toInt64(0) AS udp_rx, toInt64({read}) AS nfs_read,"
+        f" toInt64({write}) AS nfs_write, {nullable(fetched)} AS nfs_fetched,"
+        f" {nullable(sent)} AS nfs_sent, {nullable(rx)} AS nfs_tcp_rx,"
+        f" {nullable(0)} AS nfs_tcp_tx, {nullable(moved)} AS nfs_moved_rx,"
+        f" {nullable(None if moved is None else 0)} AS nfs_moved_tx"
+        for pid, (comm, rx, read, fetched, moved, write, sent) in enumerate(rows)
+    )
+    got = [
+        (r["comm"], r["sent"], r["received"])
+        for r in query(sql.replace(view, f"({fake})"))
+    ]
+    check_eq(
+        "top processes: each byte once, ranked by it",
+        got,
+        [
+            ("cache", 0, 0),
+            ("browser", 0, 1500),
+            ("writer", 1200, 0),
+            ("player", 0, 1000),
+            ("before", 0, 0),
+            ("kworker", 0, 100),
+        ],
+    )
+
+
 def ranked_rows(series):
     """Three hours of pi-a reports from START, as a subquery in
     netmon.traffic_live's place. A series is (comm, uid, its bytes per
@@ -637,7 +724,14 @@ def ranked_rows(series):
     return "(" + " UNION ALL ".join(rows) + ")"
 
 
-LATER = ("nfs_fetched", "nfs_sent", "nfs_tcp_tx", "nfs_tcp_rx")
+LATER = (
+    "nfs_fetched",
+    "nfs_sent",
+    "nfs_tcp_tx",
+    "nfs_tcp_rx",
+    "nfs_moved_tx",
+    "nfs_moved_rx",
+)
 NULL = object()  # ranked_rows: a report without LATER
 
 

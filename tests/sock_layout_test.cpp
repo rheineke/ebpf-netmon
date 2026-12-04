@@ -1,8 +1,9 @@
 // Checks where sock_layout.h finds a socket's remote port: in BTF built
 // here, laid out as struct sock_common is (skc_dport in an anonymous struct
 // in an anonymous union, byte 12), moved, and missing; and in this kernel's
-// BTF, when it has any.
+// BTF, when it has any. And the NFS servers' ports it reads from mountinfo.
 #include <cstdio>
+#include <sstream>
 
 #include "sock_layout.h"
 
@@ -71,11 +72,39 @@ void test_kernel()
 		std::printf("skip: this kernel has no BTF\n");
 }
 
+void test_nfs_ports()
+{
+	std::istringstream mountinfo(
+		// The default port, which mountinfo leaves out.
+		"36 25 0:40 / /mnt/a rw,relatime shared:80 - nfs4 "
+		"server:/a rw,vers=4.2,rsize=524288,proto=tcp,timeo=600,"
+		"addr=192.0.2.2\n"
+		"37 25 0:41 / /mnt/b rw - nfs server:/b rw,vers=3,port=20490,"
+		"mountport=892,proto=tcp\n"
+		"38 25 0:42 / /mnt/c\\040d rw - nfs4 server:/c rw,port=2049\n"
+		"39 25 0:43 / /mnt/e rw - nfs4 other:/e rw,port=12049\n"
+		"40 25 0:44 / /mnt/f rw - nfs4 again:/f rw,port=20490\n"
+		// Not NFS, though it says port=.
+		"41 25 0:45 / /mnt/g rw - cifs //server/g rw,port=445\n"
+		"42 25 0:46 / /mnt/h rw - nfs4 server:/h rw,port=0\n");
+	auto ports = nfs_server_ports(mountinfo);
+	check(ports == std::vector<unsigned short>{12049, 20490},
+	      "mountinfo: the NFS mounts' other ports, once each");
+	std::ostringstream many;
+	for (int i = 0; i < NETMON_NFS_PORTS + 3; ++i)
+		many << "50 25 0:50 / /m" << i
+		     << " rw - nfs4 s:/ rw,port=" << 3000 + i << "\n";
+	std::istringstream lots(many.str());
+	check(nfs_server_ports(lots).size() == NETMON_NFS_PORTS,
+	      "at most NETMON_NFS_PORTS");
+}
+
 }  // namespace
 
 int main()
 {
 	test_built();
 	test_kernel();
+	test_nfs_ports();
 	return failures ? 1 : 0;
 }
