@@ -54,11 +54,11 @@ IFACE_COUNTERS = ("rx_bytes", "rx_packets", "tx_bytes", "tx_packets")
 SCALE = 2.0
 # Each report's interface rows: (interface, rx_bytes, rx_packets, tx_bytes,
 # tx_packets). Less the headers' 66 bytes a packet, pi-a's interfaces carry
-# the 12 bytes received and 8 sent of its processes' rows (with SCALE), and
-# pi-b's twice that. A veth pair's bytes, which also crossed a physical
-# interface, don't count.
+# the 12 bytes received and 8 sent of its processes' rows (with SCALE), 4
+# each way over loopback, and pi-b's twice that. A veth pair's bytes, which
+# also crossed a physical interface, don't count.
 INTERFACES = {
-    "pi-a": [("eth0", 66 * 3 + 12, 3, 66 * 2 + 8, 2), ("lo", 66, 1, 66, 1)],
+    "pi-a": [("eth0", 66 * 3 + 8, 3, 66 * 2 + 4, 2), ("lo", 66 + 4, 1, 66 + 4, 1)],
     "pi-b": [("eth0", 66 * 3 + 24, 3, 66 * 2 + 16, 2), ("lo", 66, 1, 66, 1)],
 }
 for counts in INTERFACES.values():
@@ -67,10 +67,11 @@ COVERAGE = {"pi-a": 1.0, "pi-b": 0.5}
 # Each read of the router pi-a polls (tools/router_poll.py): (port, device,
 # rx_bytes, rx_packets, tx_bytes, tx_packets), as the router counts them.
 # Less 70 bytes a packet (headers and checksum), it sends pi-a the 12 bytes
-# its processes received and receives the 8 they sent, so COVERAGE holds
-# here too, and pi-b's twice that. The NAS and the Wi-Fi run no netmon.
+# its processes received less the 4 over loopback, and receives the 8 they
+# sent less 4, so COVERAGE holds here too, and pi-b's twice that. The NAS
+# and the Wi-Fi run no netmon.
 ROUTER = [
-    ("eth1", "pi-a", 70 * 2 + 8, 2, 70 * 3 + 12, 3),
+    ("eth1", "pi-a", 70 * 2 + 4, 2, 70 * 3 + 8, 3),
     ("eth2", "pi-b", 70 * 2 + 16, 2, 70 * 3 + 24, 3),
     ("eth4", "nas", 5_000, 5, 7_000, 7),
     ("wlan100", None, 300, 3, 400, 4),
@@ -460,6 +461,7 @@ def check(test_dir):
             check_eq(f"{title}: rows", len(rows), 4)  # 2 hosts x 2 comms
             check_eq(f"{title}: pids", {r["pids"] for r in rows}, {1})
     check_bucket_rates(dash)
+    check_router_heatmap(dash)
     check_top10(dash)
     check_alerts()
     check_pruned()
@@ -694,32 +696,100 @@ def check_bucket_rates(dash):
         + ", ".join(f"toInt64(1000) AS {c}" for c in COUNTERS)
         + " FROM (SELECT arrayJoin(range(360)) AS i)"
     )
-    router = (  # the same, from a router's port
-        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
-        " 'r' AS router, 'eth1' AS port, CAST('pi-a', 'Nullable(String)') AS device,"
-        " toInt64(1000) AS rx_bytes, toInt64(1000) AS tx_bytes"
-        " FROM (SELECT arrayJoin(range(360)) AS i)"
-    )
     for panel in dash["panels"]:
         if panel["type"] != "timeseries":
             continue
         sql = panel["targets"][0]["rawSql"].replace(
             "netmon.traffic_live", f"({steady})"
         )
-        sql = sql.replace("netmon.router_live", f"({router})")
-        title = panel["title"]
-        seen = set()
-        for interval in (10, 15, 20, 60):
-            series = {}  # by label: the router's has sent and received
-            for r in query(sql, interval):
-                label = tuple(
-                    v for k, v in r.items() if k not in ("time", "bytes_per_s")
-                )
-                series.setdefault(label, []).append(r["bytes_per_s"])
-            rates = [rate for v in series.values() for rate in v[1:-1]]  # whole
-            check_eq(f"{title}: flat at {interval} s buckets", len(set(rates)), 1)
-            seen |= set(rates)
-        check_eq(f"{title}: the same rate at every width", len(seen), 1)
+        if "netmon.router_live" in sql:
+            for name, rows in ROUTER_STEADY.items():
+                router = sql.replace("netmon.router_live", f"({rows(start)})")
+                check_flat(f"{panel['title']}, {name}", router)
+        else:
+            check_flat(panel["title"], sql)
+
+
+# The same steady rate from a router's port: 100 B/s, read every 10 s.
+ROUTER_STEADY = {
+    # An agent that refreshes its counters every 3 s: reads of 9 and 12 s.
+    "3 s refreshes": lambda start: (
+        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
+        " 'r' AS router, 'eth1' AS port, CAST('pi-a', 'Nullable(String)') AS device,"
+        " toInt32(10) AS interval_s,"
+        " toInt64(300 * (intDiv(10 * (i + 1), 3) - intDiv(10 * i, 3))) AS rx_bytes,"
+        " rx_bytes AS tx_bytes, toInt64(1) AS rx_packets, rx_packets AS tx_packets"
+        " FROM (SELECT arrayJoin(range(360)) AS i)"
+    ),
+    # Every fourth read missed, so the next holds 20 s.
+    "missed reads": lambda start: (
+        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
+        " 'r' AS router, 'eth1' AS port, CAST('pi-a', 'Nullable(String)') AS device,"
+        " toInt32(if(i % 4 = 1, 20, 10)) AS interval_s,"
+        " toInt64(interval_s * 100) AS rx_bytes, rx_bytes AS tx_bytes,"
+        " toInt64(1) AS rx_packets, rx_packets AS tx_packets"
+        " FROM (SELECT arrayJoin(range(360)) AS i) WHERE i % 4 != 0"
+    ),
+}
+
+
+def check_flat(title, sql):
+    """sql draws one flat line a series at every bucket width."""
+    seen = set()
+    for interval in (10, 15, 20, 60):
+        series = {}  # by label: the router's has sent and received
+        for r in query(sql, interval):
+            label = tuple(v for k, v in r.items() if k not in ("time", "bytes_per_s"))
+            series.setdefault(label, []).append(r["bytes_per_s"])
+        rates = [rate for v in series.values() for rate in v[1:-1]]  # whole
+        check_eq(f"{title}: flat at {interval} s buckets", len(set(rates)), 1)
+        seen |= set(rates)
+    check_eq(f"{title}: the same rate at every width", len(seen), 1)
+
+
+def check_router_heatmap(dash):
+    """The router heatmap over a steady hour: pi-a's processes receive and
+    send 200 B/s, 50 of it over loopback, and its port carries the other
+    150, with headers, as each of ROUTER_STEADY's agents counts it. Every
+    whole minute is 100%."""
+    start = int(START.timestamp())
+    steady = (
+        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
+        " 'pi-a' AS host, 1.0 AS scale,"
+        + ", ".join(f"toInt64(1000) AS {c}" for c in ("tcp_rx", "udp_rx", "tcp_tx"))
+        + ", toInt64(1000) AS udp_tx FROM (SELECT arrayJoin(range(360)) AS i)"
+    )
+    loopback = (
+        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
+        " 'pi-a' AS host, 'lo' AS interface, toInt64(66 * 2 + 500) AS rx_bytes,"
+        " toInt64(2) AS rx_packets, rx_bytes AS tx_bytes, rx_packets AS tx_packets"
+        " FROM (SELECT arrayJoin(range(360)) AS i)"
+    )
+    (panel,) = (
+        p
+        for p in dash["panels"]
+        if "netmon.router_live" in str(p) and p["type"] == "heatmap"
+    )
+    sql = panel["targets"][0]["rawSql"].replace("netmon.traffic_live", f"({steady})")
+    sql = sql.replace("netmon.interfaces_live", f"({loopback})")
+    for name, rows in ROUTER_STEADY.items():
+        # 150 B/s of payload, and 70 B of headers a packet of 100 B of it.
+        port = (
+            "SELECT ts, router, port, device, interval_s,"
+            " toInt64(b * 3 / 2 + 70 * intDiv(b, 100)) AS rx_bytes,"
+            " toInt64(intDiv(b, 100)) AS rx_packets,"
+            " rx_bytes AS tx_bytes, rx_packets AS tx_packets"
+            " FROM (SELECT ts, router, port, device, interval_s, rx_bytes AS b"
+            f" FROM ({rows(start)}))"
+        )
+        cells = {}
+        for r in query(sql.replace("netmon.router_live", f"({port})"), 60):
+            cells.setdefault(r["row"], []).append(round(r["accounted"], 9))
+        check_eq(
+            f"{panel['title']}, {name}: 100% each whole minute",
+            {row: set(v[1:-1]) for row, v in cells.items()},
+            {"pi-a received": {1.0}, "pi-a sent": {1.0}},
+        )
 
 
 def check_alerts():

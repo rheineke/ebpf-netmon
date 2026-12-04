@@ -25,7 +25,7 @@ fi
 # Both go unquoted into the unit's command line.
 name='[A-Za-z0-9._-]+'
 if ! [[ $router =~ ^[A-Za-z0-9._:-]+$ ]]; then
-  echo "ROUTER must be an address or host name, e.g. 192.168.1.1" >&2
+  echo "ROUTER must be an address or host name, e.g. 192.0.2.1" >&2
   exit 2
 fi
 if ! [[ $ports =~ ^($name=$name(,$name=$name)*)?$ ]]; then
@@ -42,7 +42,7 @@ cd "$(dirname "$0")/.."
 sudo apt-get install -y -qq --no-install-recommends snmp python3-click >/dev/null
 scripts/add_netmon_user.sh >/dev/null
 echo "== Checking that the router answers netmon"
-if ! (cd / && sudo -u netmon env SNMPCONFPATH=/etc/netmon-router:/etc/snmp \
+if ! (cd / && sudo -u netmon env SNMPCONFPATH=/etc/snmp:/etc/netmon-router \
   snmpget -t 3 -r 1 -On -Oqv "$router" .1.3.6.1.2.1.1.5.0); then
   echo "$router doesn't answer with /etc/netmon-router/snmp.conf" >&2
   exit 1

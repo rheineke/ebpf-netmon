@@ -8,7 +8,7 @@
 #
 # ROUTER defaults to this machine's default gateway. Some routers take a
 # user name and one password and don't say which authentication and privacy
-# protocols they use (Synology's SRM 1.3: MD5, no privacy), so this tries
+# protocols they use (some take only MD5, without privacy), so this tries
 # the usual pairs, strongest first, with the password for both, and keeps
 # the first the router answers. net-snmp's tools read the file through
 # SNMPCONFPATH, so no secret is on a command line.
@@ -61,9 +61,10 @@ conf() {
     printf 'noPersistentLoad yes\nnoPersistentSave yes\n'
   } | sudo -u netmon sh -c 'umask 077 && cat >"$1"' sh "$try/snmp.conf"
 }
-# sysName.0, numeric: Debian loads no MIBs.
+# sysName.0, numeric: Debian loads no MIBs. The last folder holds, so the
+# system's snmp.conf can't change the pair being tried.
 answers() {
-  (cd / && sudo -u netmon env SNMPCONFPATH="$try:/etc/snmp" \
+  (cd / && sudo -u netmon env SNMPCONFPATH="/etc/snmp:$try" \
     snmpget -t 2 -r 0 -On -Oqv "$router" .1.3.6.1.2.1.1.5.0 2>/dev/null)
 }
 

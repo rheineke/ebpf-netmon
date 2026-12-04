@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sets up the router poller as on a Pi, with this machine's own snmpd as the
 # router: scripts/configure_router_snmp.sh finds the protocols of an SNMPv3
-# user with MD5 and no privacy, as Synology's routers have, and
+# user with MD5 and no privacy, as some routers take, and
 # scripts/install_router.sh runs the poller as netmon, which writes rows for
 # this machine's interface. Needs systemd, sudo, and Debian's snmpd on
 # 127.0.0.1; it adds a user to snmpd. CI runs it.
@@ -17,7 +17,14 @@ fail() {
 user=nmci
 password=nmci-password-1
 start=$(mktemp) # rows written after this are the poller's
-trap 'rm -f "$start"' EXIT
+# Defaults of the admin's own in the system's snmp.conf, which mustn't
+# change the poller's login.
+sys_conf=/etc/snmp/snmp.conf
+saved=$(mktemp)
+if [ -f $sys_conf ]; then cp $sys_conf "$saved"; fi # readable by all
+trap 'sudo tee $sys_conf <"$saved" >/dev/null; rm -f "$start" "$saved"' EXIT
+printf 'defSecurityLevel noAuthNoPriv\ndefSecurityName nobody\n' \
+  | sudo tee -a $sys_conf >/dev/null
 sudo systemctl stop snmpd
 echo "createUser $user MD5 $password" | sudo tee -a /var/lib/snmp/snmpd.conf >/dev/null
 echo "rouser $user auth" | sudo tee /etc/snmp/snmpd.conf.d/netmon-test.conf >/dev/null
@@ -66,7 +73,9 @@ scripts/install_router.sh 127.0.0.1 "$iface=this-host"
 files=
 for _ in $(seq 30); do
   curl -fs https://github.com >/dev/null || true
-  files=$(sudo find /var/lib/netmon-router/raw -name '*.router.jsonl' -newer "$start")
+  # No folder until the second read writes a row.
+  files=$(sudo find /var/lib/netmon-router/raw -name '*.router.jsonl' \
+    -newer "$start" 2>/dev/null || true)
   [ -n "$files" ] && break
   sleep 2
 done

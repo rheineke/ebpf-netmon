@@ -8,9 +8,9 @@ interfaces it reads, reads in chunks, what moved, restarts, renumbering,
 failures, and the files it writes, whose rows the converter must take for
 netmon.router. The second needs root, net-snmp's snmpd and snmp, and
 python3-click or uv's environment: it makes a dummy interface and an SNMPv3
-user with MD5 and no privacy, as Synology's routers have, sends known
-traffic out of the interface, and checks the poller's rows against what the
-kernel counted.
+user with MD5 and no privacy, as some routers take, sends known traffic out
+of the interface, and checks the poller's rows against what the kernel
+counted.
 """
 
 import contextlib
@@ -35,7 +35,6 @@ sys.path.insert(0, str(TOOLS))
 import router_poll  # noqa: E402
 
 IFX = router_poll.IFX
-OPER = router_poll.IF_OPER_STATUS
 NO_SUCH = "No Such Instance currently exists at this OID"
 PATTERN = re.compile(r"^(eth|wlan)\d+$")
 T0 = dt.datetime(2026, 12, 3, 10, 59, 40, tzinfo=dt.UTC).timestamp()
@@ -49,7 +48,8 @@ def check(name, got, want):
 
 class Router:
     """A made-up agent: interfaces {index: [name, up, counts]}, counts by
-    ifXTable column (6-13), as snmpget and snmpwalk would give them."""
+    ifXTable column (6-13), as snmpget and snmpwalk would give them through
+    parse(). An interface that is down keeps its counts."""
 
     def __init__(self, interfaces, name="router-a"):
         self.interfaces, self.name = interfaces, name
@@ -57,9 +57,8 @@ class Router:
 
     def values(self):
         values = {router_poll.SYS_NAME: self.name}
-        for index, (name, up, counts) in self.interfaces.items():
+        for index, (name, _up, counts) in self.interfaces.items():
             values[f"{IFX}.1.{index}"] = name
-            values[f"{OPER}.{index}"] = "1" if up else "2"
             for column, n in counts.items():
                 values[f"{IFX}.{column}.{index}"] = str(n)
         return values
@@ -83,20 +82,25 @@ def counts(rx=0, rx_packets=(0, 0, 0), tx=0, tx_packets=(0, 0, 0)):
 
 
 def check_parse():
+    # snmpget -On -Oq -Ox: strings in hex, 16 bytes a line.
     text = (
-        f'.{IFX}.1.4 "eth0"\n'
+        f'.{IFX}.1.4 "65 74 68 30 "\n'
         f".{IFX}.6.4 1165292602412\n"
         f".{IFX}.8.4 {NO_SUCH}\n"
-        f'.{router_poll.SYS_NAME} "a "quoted" name"\n'
+        f'.{router_poll.SYS_NAME} "43 61 66 C3 A9 20 22 72 6F 75 74 65 72 22 20 C3 \n'
+        "BC 20 77 69 74 68 20 61 20 6C 6F 6E 67 20 6E 61 \n"
+        '6D 65 FF "\n'
+        f'.{IFX}.1.5 ""\n'
     )
     check(
-        "parse: no leading dots, no quotes, values with spaces",
+        "parse: no leading dots, strings from hex, over lines, UTF-8 or not",
         router_poll.parse(text),
         {
             f"{IFX}.1.4": "eth0",
             f"{IFX}.6.4": "1165292602412",
             f"{IFX}.8.4": NO_SUCH,
-            router_poll.SYS_NAME: 'a "quoted" name',
+            router_poll.SYS_NAME: 'Café "router" ü with a long name\ufffd',
+            f"{IFX}.1.5": "",
         },
     )
     check("index_of", router_poll.index_of(f"{IFX}.1.17", f"{IFX}.1"), 17)
@@ -131,9 +135,9 @@ def check_discover_and_read():
     )
     name, ports = router_poll.discover("10.0.0.1", PATTERN, router)
     check(
-        "discover: up interfaces that match",
+        "discover: interfaces that match, up or down",
         ports,
-        {4: "eth0", 5: "eth1", 23: "wlan000"},
+        {4: "eth0", 5: "eth1", 7: "eth3", 23: "wlan000"},
     )
     check("discover: the address when the router has no name", name, "10.0.0.1")
     router.calls.clear()
@@ -143,7 +147,7 @@ def check_discover_and_read():
         got["eth0"],
         router_poll.Counters(1000, 11, 2000, 22),
     )
-    check("read: one GET for three", [c[0] for c in router.calls], ["snmpget"])
+    check("read: one GET for four", [c[0] for c in router.calls], ["snmpget"])
 
     many = {i: [f"eth{i}", True, counts(i, (1, 0, 0), i, (1, 0, 0))] for i in range(9)}
     router = Router(many)
@@ -305,31 +309,58 @@ def check_poller():
             "after a restart: from zero", (row["rx_bytes"], row["tx_bytes"]), (40, 50)
         )
 
-        # Indexes swap: no row, then a fresh start, then rows again.
+        # The router renumbers its interfaces, their counts going with them:
+        # looked up again at once, and the read counts from the last.
         clock.t += 10
-        router.interfaces[4][0], router.interfaces[5][0] = "eth1", "eth0"
+        eth0, eth1 = router.interfaces.pop(4), router.interfaces.pop(5)
+        eth1[2] = counts(1610, (6, 1, 0), 30, (3, 0, 0))
+        router.interfaces |= {14: eth0, 15: eth1}
         lines = len(rows_of(nxt))
-        check("renumbered: nothing written", p.poll(), 0)
-        clock.t += 10
-        check("then a first read again", p.poll(), 0)
-        clock.t += 10
-        router.interfaces[4][2] = counts(41, (2, 0, 0), 50, (2, 0, 0))  # now eth1
-        p.poll()
-        rows = rows_of(nxt)[lines:]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            check("renumbered: the read's row", p.poll(), 1)
+        check("and says so", "looking the interfaces up again" in err.getvalue(), True)
         check(
-            "then rows by the new names",
-            [(r["port"], r["device"], r["rx_bytes"]) for r in rows],
-            [("eth1", "pi-a", 1)],
+            "by name, from the last read",
+            [(r["port"], r["device"], r["rx_bytes"]) for r in rows_of(nxt)[lines:]],
+            [("eth1", "pi-a", 100)],
         )
+        check("the new indexes", p.ports, {14: "eth0", 15: "eth1"})
 
-        # A port that comes up is read from the next lookup on.
-        router.interfaces[6] = ["eth2", True, counts(5, (1, 0, 0), 5, (1, 0, 0))]
+        # A port whose link is down at a lookup, as when the machine on it
+        # restarts: still read, so what it moves when it's back counts.
+        router.interfaces[15][1] = False
+        clock.t += router_poll.REDISCOVER_S
+        check("a port down at a lookup: nothing moved", p.poll(), 0)
+        router.interfaces[15][1] = True
+        router.interfaces[15][2] = counts(1710, (7, 1, 0), 30, (3, 0, 0))
         clock.t += 10
         p.poll()
-        check("a port up since the lookup: not read yet", "eth2" in p.prev, False)
+        row = rows_of(nxt)[-1]
+        check("then what it moved", (row["port"], row["rx_bytes"]), ("eth1", 100))
+
+        # An interface added is read from the next lookup on.
+        router.interfaces[16] = ["eth2", True, counts(5, (1, 0, 0), 5, (1, 0, 0))]
+        clock.t += 10
+        p.poll()
+        check(
+            "an interface added since the lookup: not read yet", "eth2" in p.prev, False
+        )
         clock.t += router_poll.REDISCOVER_S
         p.poll()
         check("read after the next lookup", "eth2" in p.prev, True)
+
+        # One without octet counts is left out, and the log says so once.
+        router.interfaces[16][2].pop(6)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(2):
+                clock.t += 10
+                p.poll()
+        check(
+            "no octet counts: said once",
+            err.getvalue().count("no 64-bit octet counts for eth2"),
+            1,
+        )
+        check("and not read", "eth2" in p.prev, False)
 
 
 def check_clock():
@@ -383,6 +414,8 @@ def check_cli():
 # The real agent: a dummy interface only this test sends on.
 DEV, PORT = "nmtest0", 16161
 USER, PASSWORD = "nmtest", "nmtest-password"
+# Past 16 bytes, which net-snmp prints over lines, and not ASCII.
+SYS_NAME = "Café router ü, a test"
 
 
 def proc_counters(dev):
@@ -408,7 +441,10 @@ def check_snmpd():
         sh("ip", "addr", "add", "10.213.0.1/24", "dev", DEV)
         sh("ip", "link", "set", DEV, "up")
         conf = tmp / "snmpd.conf"
-        conf.write_text(f"createUser {USER} MD5 {PASSWORD}\nrouser {USER} auth\n")
+        conf.write_text(
+            f"createUser {USER} MD5 {PASSWORD}\nrouser {USER} auth\n"
+            f"sysName {SYS_NAME}\n"
+        )
         persist = tmp / "persist"
         persist.mkdir()
         agent = subprocess.Popen(
@@ -460,7 +496,7 @@ def check_snmpd():
         check(
             "its names",
             (row["router"], row["port"], row["device"], row["host"]),
-            (socket.gethostname(), DEV, "pi-test", "h"),
+            (SYS_NAME, DEV, "pi-test", "h"),
         )
         check("its interval", 7 <= row["interval_s"] <= 12, True)
 

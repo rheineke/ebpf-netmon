@@ -4,8 +4,9 @@ hourly JSON-lines files beside netmon's.
   python3 tools/router_poll.py --router ADDRESS [--ports eth1=pi-a,...]
 
 Every --interval seconds, on multiples of it, it reads IF-MIB's 64-bit
-counters (ifXTable) of the router's interfaces that are up and whose names
-match --interfaces. It writes what each moved since the last read to
+counters (ifXTable) of the router's interfaces whose names match
+--interfaces, up or down: a port's counts hold while its link is down, as
+when the machine on it restarts. It writes what each moved since the last read to
 OUT/YYYY-MM-DD/HH.router.jsonl (UTC), a line per interface that moved
 anything, as netmon writes its interfaces'. The counts are the router's: rx
 is what the router received on the port, which is what the device on it
@@ -16,8 +17,10 @@ its port, and traffic from devices without netmon seen.
 Packets are unicast, multicast and broadcast together. An interface's first
 read only sets where it counts from, and a counter below its last value
 restarted, with the router, so it counts from zero. The interfaces are
-looked up again every few minutes, so a port plugged in later appears, and
-at once if an index names another interface.
+looked up again every few minutes, so one added later appears, and at once
+if an index names another interface; rows go by name, so no read is lost.
+A row after missed reads holds their bytes too, with interval_s saying how
+long it covers.
 
 SNMP goes through net-snmp's snmpwalk and snmpget, which take the version,
 user and passwords from snmp.conf in $SNMPCONFPATH
@@ -38,7 +41,6 @@ from pathlib import Path
 import click
 
 SYS_NAME = "1.3.6.1.2.1.1.5.0"
-IF_OPER_STATUS = "1.3.6.1.2.1.2.2.1.8"  # 1 is up
 IFX = "1.3.6.1.2.1.31.1.1.1"  # ifXTable's columns: .1 is ifName
 # Octets, then unicast, multicast and broadcast packets, in and out.
 IN, OUT = (6, 7, 8, 9), (10, 11, 12, 13)
@@ -65,22 +67,33 @@ class Counters:
 
 
 def parse(text):
-    """snmpget/snmpwalk -On -Oq output -> {oid: value}, OIDs without the
-    leading dot and strings without their quotes."""
-    values = {}
+    """snmpget/snmpwalk -On -Oq -Ox output -> {oid: value}, OIDs without the
+    leading dot. -Ox gives every string in hex, quoted, 16 bytes a line, so
+    no name breaks a line: they come back as text, UTF-8 or not."""
+    values, oid = {}, None
     for line in text.splitlines():
-        oid, _, value = line.strip().partition(" ")
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] == '"':
-            value = value[1:-1]
-        values[oid.removeprefix(".")] = value
-    return values
+        if line.startswith("."):
+            oid, _, values[oid] = line.partition(" ")
+        elif oid is not None:  # a long string's next line
+            values[oid] += line
+    return {oid.removeprefix("."): decode(v.strip()) for oid, v in values.items()}
+
+
+def decode(value):
+    """A hex string's text; anything else, as it is."""
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        try:
+            return bytes.fromhex(value[1:-1]).decode("utf-8", "replace")
+        except ValueError:
+            return value[1:-1]
+    return value
 
 
 def snmp(command, router, oids):
     """Runs snmpget or snmpwalk on router; returns parse()'s {oid: value}."""
-    # -Oe: enumerations as numbers, whichever MIBs are loaded.
-    args = [command, "-On", "-Oq", "-Oe", "-t", "2", "-r", "1", router, *oids]
+    # -Oe: enumerations as numbers, whichever MIBs are loaded. -Ox: strings
+    # in hex, which parse() decodes.
+    args = [command, "-On", "-Oq", "-Oe", "-Ox", "-t", "2", "-r", "1", router, *oids]
     try:
         out = subprocess.run(args, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired as e:
@@ -102,18 +115,12 @@ def number(value):
 
 
 def discover(router, pattern, run=snmp):
-    """The router's name and its interfaces to read, {index: name}: those up
+    """The router's name and its interfaces to read, {index: name}: those
     whose names match pattern."""
-    names = {}
+    ports = {}
     for oid, name in run("snmpwalk", router, [f"{IFX}.1"]).items():
-        if (index := index_of(oid, f"{IFX}.1")) is not None:
-            names[index] = name
-    up = run("snmpwalk", router, [IF_OPER_STATUS])
-    ports = {
-        index: name
-        for index, name in names.items()
-        if pattern.search(name) and up.get(f"{IF_OPER_STATUS}.{index}") == "1"
-    }
+        if (index := index_of(oid, f"{IFX}.1")) is not None and pattern.search(name):
+            ports[index] = name
     return run("snmpget", router, [SYS_NAME]).get(SYS_NAME) or router, ports
 
 
@@ -217,26 +224,37 @@ class Poller:
         self.now, self.monotonic = now, monotonic
         self.name, self.ports, self.found = router, {}, None
         self.prev, self.last = {}, None  # the last read, and when
+        self.uncounted = set()  # interfaces without octet counts, told once
+
+    def look_up(self, t):
+        name, ports = discover(self.router, self.pattern, self.run)
+        if (name, ports) != (self.name, self.ports):
+            listed = ", ".join(
+                f"{p} ({self.devices[p]})" if p in self.devices else p
+                for p in sorted(ports.values())
+            )
+            log(f"reading {name} at {self.router}: {listed or 'no interfaces'}")
+        self.name, self.ports, self.found = name, ports, t
 
     def poll(self):
         """Reads once; returns the rows written. Raises SnmpError, keeping
         the last read, so the next one counts from it."""
         t = self.monotonic()
         if self.found is None or t - self.found >= REDISCOVER_S:
-            name, ports = discover(self.router, self.pattern, self.run)
-            if (name, ports) != (self.name, self.ports):
-                listed = ", ".join(
-                    f"{p} ({self.devices[p]})" if p in self.devices else p
-                    for p in sorted(ports.values())
-                )
-                log(f"reading {name} at {self.router}: {listed or 'no interfaces'}")
-            self.name, self.ports, self.found = name, ports, t
+            self.look_up(t)
         try:
             cur = read(self.router, self.ports, self.run)
         except Renumbered as e:
+            # The last read is by name, so it still holds: look up and read.
             log(f"{e}; looking the interfaces up again")
-            self.found, self.prev = None, {}
-            return 0
+            self.found = None
+            self.look_up(t)
+            cur = read(self.router, self.ports, self.run)
+        uncounted = set(self.ports.values()) - cur.keys()
+        if uncounted - self.uncounted:
+            names = ", ".join(sorted(uncounted - self.uncounted))
+            log(f"{self.name} gives no 64-bit octet counts for {names}")
+        self.uncounted = uncounted
         ts = int(self.now())
         interval = max(1, round(t - self.last)) if self.last is not None else 0
         moved = deltas(cur, self.prev)
@@ -287,7 +305,7 @@ def wait_for_clock(limit, synced=clock_synced, sleep=time.sleep):
 @click.option(
     "--router",
     required=True,
-    help="the router's address, as net-snmp takes it: 192.168.1.1, udp:HOST:PORT",
+    help="the router's address, as net-snmp takes it: 192.0.2.1, udp:HOST:PORT",
 )
 @click.option(
     "--out",
