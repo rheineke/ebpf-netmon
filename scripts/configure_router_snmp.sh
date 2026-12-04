@@ -61,11 +61,11 @@ conf() {
     printf 'noPersistentLoad yes\nnoPersistentSave yes\n'
   } | sudo -u netmon sh -c 'umask 077 && cat >"$1"' sh "$try/snmp.conf"
 }
-# sysName.0, numeric: Debian loads no MIBs. The last folder holds, so the
-# system's snmp.conf can't change the pair being tried.
+# sysName.0, as the poller reads: numeric, with no MIBs, and from the file
+# being tried alone, so the system's snmp.conf can't change the pair.
 answers() {
-  (cd / && sudo -u netmon env SNMPCONFPATH="/etc/snmp:$try" \
-    snmpget -t 2 -r 0 -On -Oqv "$router" .1.3.6.1.2.1.1.5.0 2>/dev/null)
+  (cd / && sudo -u netmon env SNMPCONFPATH="$try" \
+    snmpget -m '' -t 2 -r 0 -On -Oqv "$router" .1.3.6.1.2.1.1.5.0 2>/dev/null)
 }
 
 found=

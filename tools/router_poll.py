@@ -15,16 +15,20 @@ sent. --ports names the device on each port, which its rows carry as device
 its port, and traffic from devices without netmon seen.
 
 Packets are unicast, multicast and broadcast together. An interface's first
-read only sets where it counts from, and a counter below its last value
-restarted, with the router, so it counts from zero. The interfaces are
-looked up again every few minutes, so one added later appears, and at once
-if an index names another interface; rows go by name, so no read is lost.
-A row after missed reads holds their bytes too, with interval_s saying how
-long it covers: after a restart, no longer than the router has been up.
+read only sets where it counts from, and one with a counter below its last
+value started again, as when the router restarts, so it counts from zero.
+The interfaces are looked up again every few minutes, so one added later
+appears, and at once if an index names another interface; rows go by name,
+so no read is lost. A row after missed reads holds their bytes too, with
+interval_s saying how long it covers. When a counter goes back and the
+router says it has been up for less than that, it restarted since the last
+read: every port counts from zero, over no longer than it has been up.
 
 SNMP goes through net-snmp's snmpwalk and snmpget, which take the version,
 user and passwords from snmp.conf in $SNMPCONFPATH
-(scripts/configure_router_snmp.sh), so no secret is on a command line.
+(scripts/configure_router_snmp.sh), so no secret is on a command line. The
+settings there can change how they print what they read too, so the path
+should hold only that file, not the system's /etc/snmp.
 """
 
 import ctypes
@@ -41,8 +45,8 @@ from pathlib import Path
 import click
 
 SYS_NAME = "1.3.6.1.2.1.1.5.0"
-# hrSystemUptime, the router's, then sysUpTime, its agent's: hundredths of
-# a second.
+# hrSystemUptime, the router's, and sysUpTime, its agent's: hundredths of a
+# second.
 UPTIMES = ("1.3.6.1.2.1.25.1.1.0", "1.3.6.1.2.1.1.3.0")
 IFX = "1.3.6.1.2.1.31.1.1.1"  # ifXTable's columns: .1 is ifName
 # Octets, then unicast, multicast and broadcast packets, in and out.
@@ -67,6 +71,9 @@ class Counters:
     rx_packets: int
     tx_bytes: int
     tx_packets: int
+
+
+ZERO = Counters(0, 0, 0, 0)
 
 
 def parse(text):
@@ -94,9 +101,10 @@ def decode(value):
 
 def snmp(command, router, oids):
     """Runs snmpget or snmpwalk on router; returns parse()'s {oid: value}."""
-    # -Oe: enumerations as numbers, whichever MIBs are loaded. -Ox: strings
-    # in hex, which parse() decodes. -Ot: time ticks as numbers.
-    args = [command, "-On", "-Oq", "-Oe", "-Ox", "-Ot", "-t", "2", "-r", "1"]
+    # -m "": no MIBs, which numeric OIDs don't need. -Oe: enumerations as
+    # numbers. -Ox: strings in hex, which parse() decodes. -Ot: time ticks as
+    # numbers.
+    args = [command, "-m", "", "-On", "-Oq", "-Oe", "-Ox", "-Ot", "-t", "2", "-r", "1"]
     args += [router, *oids]
     try:
         out = subprocess.run(args, capture_output=True, text=True, timeout=60)
@@ -158,14 +166,15 @@ def read(router, ports, run=snmp):
     return counters
 
 
-def uptime(router, run=snmp):
-    """Seconds since the router started, or its agent, or None if it says
-    neither."""
-    values = run("snmpget", router, list(UPTIMES))
-    for oid in UPTIMES:
-        if (ticks := number(values.get(oid, ""))) is not None:
-            return ticks / 100
-    return None
+def uptimes(router, run=snmp):
+    """Seconds since the router started and since its agent did, each None
+    if it doesn't say, or doesn't answer."""
+    try:
+        values = run("snmpget", router, list(UPTIMES))
+    except SnmpError:
+        values = {}
+    ticks = (number(values.get(oid, "")) for oid in UPTIMES)
+    return tuple(None if t is None else t / 100 for t in ticks)
 
 
 def restarted(cur, prev):
@@ -252,7 +261,7 @@ class Poller:
         self.router, self.pattern, self.devices = router, pattern, devices
         self.host, self.out, self.run = host, Path(out), run
         self.now, self.monotonic = now, monotonic
-        self.name, self.ports, self.found = router, {}, None
+        self.name, self.ports, self.found = None, {}, None
         self.prev, self.last = {}, None  # the last read, and when
         self.uncounted = set()  # interfaces without octet counts, told once
         self.unmatched = set()  # --ports no interface has, told once
@@ -292,14 +301,20 @@ class Poller:
         self.uncounted = uncounted
         ts = int(self.now())
         interval = max(1, round(t - self.last)) if self.last is not None else 0
-        moved = deltas(cur, self.prev)
-        intervals = dict.fromkeys(moved, interval)
-        if again := restarted(cur, self.prev) & moved.keys():
-            # Its counts are since it started, which may be well after the
-            # last read, as when the router restarts.
-            if (up := uptime(self.router, self.run)) is not None:
-                for port in again:
-                    intervals[port] = max(1, min(interval, round(up)))
+        prev, capped = self.prev, {}
+        if again := restarted(cur, prev):
+            # Counts since it started, which may be well after the last read.
+            router_up, agent_up = uptimes(self.router, self.run)
+            if router_up is not None and router_up < interval:
+                # The router restarted since the last read: every port, even
+                # one whose counts have passed their old ones.
+                again, interval = set(prev), max(1, round(router_up))
+            elif router_up is None and agent_up is not None:
+                # Maybe the agent alone restarted: only those that went back.
+                capped = dict.fromkeys(again, max(1, min(interval, round(agent_up))))
+            prev = prev | dict.fromkeys(again, ZERO)
+        moved = deltas(cur, prev)
+        intervals = {port: capped.get(port, interval) for port in moved}
         self.prev, self.last = cur, t
         if not moved:
             return 0

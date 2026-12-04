@@ -17,14 +17,14 @@ fail() {
 user=nmci
 password=nmci-password-1
 start=$(mktemp) # rows written after this are the poller's
-# Defaults of the admin's own in the system's snmp.conf, which mustn't
-# change the poller's login.
+# Settings of the admin's own in the system's snmp.conf, which mustn't
+# change the poller's login, or how net-snmp prints what it reads.
 sys_conf=/etc/snmp/snmp.conf
 saved=$(mktemp)
 if [ -f $sys_conf ]; then cp $sys_conf "$saved"; fi # readable by all
 trap 'sudo tee $sys_conf <"$saved" >/dev/null; rm -f "$start" "$saved"' EXIT
-printf 'defSecurityLevel noAuthNoPriv\ndefSecurityName nobody\n' \
-  | sudo tee -a $sys_conf >/dev/null
+printf '%s\n' 'defSecurityLevel noAuthNoPriv' 'defSecurityName nobody' \
+  'printValueOnly yes' 'numericTimeticks no' | sudo tee -a $sys_conf >/dev/null
 sudo systemctl stop snmpd
 echo "createUser $user MD5 $password" | sudo tee -a /var/lib/snmp/snmpd.conf >/dev/null
 echo "rouser $user auth" | sudo tee /etc/snmp/snmpd.conf.d/netmon-test.conf >/dev/null

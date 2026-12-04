@@ -12,10 +12,9 @@ Wants=network-online.target
 [Service]
 User=netmon
 EnvironmentFile=/etc/default/netmon-router
-# Debian's /etc/snmp/snmp.conf keeps net-snmp from loading MIBs, which the
-# numeric OIDs don't need. net-snmp reads the folders in order and the last
-# says what holds, so the login comes after anything the system sets.
-Environment=SNMPCONFPATH=/etc/snmp:/etc/netmon-router
+# The login alone, not the system's /etc/snmp, whose settings would change
+# the login or how net-snmp prints what it reads.
+Environment=SNMPCONFPATH=/etc/netmon-router
 ExecStart=/usr/bin/python3 /opt/netmon/router_poll.py --router ${ROUTER} \
   --ports ${PORTS} --out /var/lib/netmon-router/raw
 Restart=on-failure

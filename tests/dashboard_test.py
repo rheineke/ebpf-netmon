@@ -39,7 +39,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -296,6 +295,7 @@ def fill_macros(sql, interval=3600):
     """Does what Grafana and its ClickHouse plugin do before sending SQL."""
     end = START + dt.timedelta(hours=HOURS)
     sql = sql.replace("${host:singlequote}", "'pi-a', 'pi-b'")
+    sql = sql.replace("$__fromTime", f"toDateTime({int(START.timestamp())})")
     sql = re.sub(
         r"\$__timeFilter\((\w+)\)",
         rf"\1 >= toDateTime({int(START.timestamp())}) AND "
@@ -708,6 +708,25 @@ def check_bucket_rates(dash):
             for name, rows in ROUTER_STEADY.items():
                 router = sql.replace("netmon.router_live", f"({rows(start)})")
                 check_flat(f"{panel['title']}, {name}", router)
+            # A day's gap: its average from the range's start, not before.
+            gap = sql.replace("netmon.router_live", f"({ROUTER_LONG_GAP(start)})")
+            for interval in (10, 60):
+                series = {}
+                for r in query(gap, interval):
+                    at = dt.datetime.fromisoformat(r["time"])
+                    series.setdefault(r["port"], []).append((at, r["bytes_per_s"]))
+                check_eq(
+                    f"{panel['title']}, a day unread, at {interval} s: from the"
+                    " range's start, at the rate",
+                    {
+                        p: (v[0][0], {rate for _, rate in v[:-1]})
+                        for p, v in series.items()
+                    },
+                    {
+                        f"pi-a {d}": (START.replace(tzinfo=None), {100.0})
+                        for d in ("sent", "received")
+                    },
+                )
         else:
             check_flat(panel["title"], sql)
 
@@ -733,6 +752,17 @@ ROUTER_STEADY = {
         " FROM (SELECT arrayJoin(range(360)) AS i) WHERE i % 4 != 0"
     ),
 }
+
+# The same port's first read after a day unread, the router up all along (its
+# SNMP off, say), 20 minutes into the hour; then every 10 s to its end.
+ROUTER_LONG_GAP = lambda start: (  # noqa: E731
+    f"SELECT toDateTime64({start} + 1200 + 10 * i, 6, 'UTC') AS ts,"
+    " 'r' AS router, 'eth1' AS port, CAST('pi-a', 'Nullable(String)') AS device,"
+    " toInt32(if(i = 0, 86400 + 1200, 10)) AS interval_s,"
+    " toInt64(interval_s * 100) AS rx_bytes, rx_bytes AS tx_bytes,"
+    " toInt64(intDiv(interval_s, 10)) AS rx_packets, rx_packets AS tx_packets"
+    " FROM (SELECT arrayJoin(range(241)) AS i)"
+)
 
 
 def check_flat(title, sql):
@@ -776,9 +806,10 @@ def check_router_heatmap(dash):
     )
     sql = panel["targets"][0]["rawSql"].replace("netmon.traffic_live", f"({steady})")
     sql = sql.replace("netmon.interfaces_live", f"({loopback})")
-    for name, rows in ROUTER_STEADY.items():
-        # 150 B/s of payload, and 70 B of headers a packet of 100 B of it.
-        port = (
+
+    def port(rows):
+        """150 B/s of payload, and 70 B of headers a packet of 100 B of it."""
+        return (
             "SELECT ts, router, port, device, interval_s,"
             " toInt64(b * 3 / 2 + 70 * intDiv(b, 100)) AS rx_bytes,"
             " toInt64(intDiv(b, 100)) AS rx_packets,"
@@ -786,72 +817,120 @@ def check_router_heatmap(dash):
             " FROM (SELECT ts, router, port, device, interval_s, rx_bytes AS b"
             f" FROM ({rows(start)}))"
         )
+
+    def cells(rows, interval):
+        got = {}
+        for r in query(sql.replace("netmon.router_live", f"({port(rows)})"), interval):
+            at = dt.datetime.fromisoformat(r["time"]).replace(tzinfo=dt.UTC)
+            got.setdefault(r["row"], []).append((at, round(r["accounted"], 9)))
+        return got
+
+    for name, rows in ROUTER_STEADY.items():
         for interval in (10, 15, 60):
-            cells = {}
-            for r in query(sql.replace("netmon.router_live", f"({port})"), interval):
-                cells.setdefault(r["row"], []).append(round(r["accounted"], 9))
             # 61 minutes: the hour's, and the one its last read starts.
             check_eq(
                 f"{panel['title']}, {name}, at {interval} s: 100% each whole minute",
-                {row: (len(v), set(v[1:-1])) for row, v in cells.items()},
+                {
+                    row: (len(v), {a for _, a in v[1:-1]})
+                    for row, v in cells(rows, interval).items()
+                },
                 {"pi-a received": (61, {1.0}), "pi-a sent": (61, {1.0})},
             )
+    # A read after two missed, 10 s into the range: none of it before.
+    edge = lambda start: (  # noqa: E731
+        f"SELECT toDateTime64({start} + 10 * (i + 1), 6, 'UTC') AS ts,"
+        " 'r' AS router, 'eth1' AS port, CAST('pi-a', 'Nullable(String)') AS device,"
+        " toInt32(if(i = 0, 30, 10)) AS interval_s,"
+        " toInt64(interval_s * 100) AS rx_bytes, rx_bytes AS tx_bytes,"
+        " toInt64(intDiv(interval_s, 10)) AS rx_packets, rx_packets AS tx_packets"
+        " FROM (SELECT arrayJoin(range(360)) AS i)"
+    )
+    check_eq(
+        f"{panel['title']}, reads missed before the range: no cell before it",
+        {row: (v[0][0], len(v)) for row, v in cells(edge, 10).items()},
+        {"pi-a received": (START, 61), "pi-a sent": (START, 61)},
+    )
+    # After a day unread, the buckets the read covers stay blank: when the
+    # port moved its bytes isn't known.
+    for interval, step in ((10, 60), (600, 600)):
+        first = START + dt.timedelta(seconds=(1200 // step + 1) * step)
+        n = (3600 - (1200 // step + 1) * step) // step + 1
+        check_eq(
+            f"{panel['title']}, a day unread, at {interval} s: blank till the read",
+            {
+                row: (v[0][0], len(v), {a for _, a in v})
+                for row, v in cells(ROUTER_LONG_GAP, interval).items()
+            },
+            {"pi-a received": (first, n, {1.0}), "pi-a sent": (first, n, {1.0})},
+        )
 
 
 def check_live_edge(dash):
-    """The router panels at the live edge, with rows every 10 s up to now:
-    the newest bucket, which the router's rows or netmon's may have only
-    part of, waits until both have it all, so no cell is partial, even with
-    netmon's rows a minute behind the router's. 100% each minute, and one
-    rate for the port."""
-    now = int(time.time()) // 10 * 10
-    base = (now - 1800) // 60 * 60
+    """The router panels at the live edge, now() a minute's start, with rows
+    every 10 s: the newest bucket, which the router's rows or netmon's may
+    hold only part of, shows once both hold all of it, and no later,
+    whichever side is behind; unless one has stopped, which leaves the rest
+    showing (red). 100% each minute, and one rate for the port."""
+    now = int(START.timestamp()) + 7200
+    base = now - 1800
 
     def rows(end):  # every 10 s from base to end
         return (
-            f"FROM (SELECT toDateTime64({base} + 10 * i, 6, 'UTC') AS ts, i"
+            f"FROM (SELECT toDateTime64({base} + 10 * i, 6, 'UTC') AS ts"
             " FROM (SELECT arrayJoin(range(200)) AS i))"
             f" WHERE ts <= toDateTime({end})"
         )
 
-    for lag in (0, 60):
+    # netmon's last row, the router's: the newest minute of the heatmap,
+    # and the newest 30 s of "Router ports", to show.
+    cases = {
+        "both a bucket's first 10 s in": (now, now, now - 60, now - 30),
+        "both at a bucket's end": (now - 10, now - 10, now - 60, now - 30),
+        "netmon a minute behind": (now - 60, now, now - 120, now - 30),
+        "the router a minute behind": (now, now - 60, now - 120, now - 90),
+        "netmon stopped": (now - 600, now, now, now - 30),
+    }
+    for case, (netmon_end, router_end, *newest) in cases.items():
         steady = (
             "SELECT ts, 'pi-a' AS host, 1.0 AS scale, toInt64(1000) AS tcp_rx,"
-            f" tcp_rx AS udp_rx, tcp_rx AS tcp_tx, tcp_rx AS udp_tx {rows(now - lag)}"
+            f" tcp_rx AS udp_rx, tcp_rx AS tcp_tx, tcp_rx AS udp_tx {rows(netmon_end)}"
         )
         loopback = (
             "SELECT ts, 'pi-a' AS host, 'lo' AS interface,"
             " toInt64(66 * 2 + 500) AS rx_bytes, toInt64(2) AS rx_packets,"
-            f" rx_bytes AS tx_bytes, rx_packets AS tx_packets {rows(now - lag)}"
+            f" rx_bytes AS tx_bytes, rx_packets AS tx_packets {rows(netmon_end)}"
         )
         port = (
             "SELECT ts, 'r' AS router, 'eth1' AS port,"
             " CAST('pi-a', 'Nullable(String)') AS device, toInt32(10) AS interval_s,"
             " toInt64(1500 + 70 * 15) AS rx_bytes, toInt64(15) AS rx_packets,"
-            f" rx_bytes AS tx_bytes, rx_packets AS tx_packets {rows(now)}"
+            f" rx_bytes AS tx_bytes, rx_packets AS tx_packets {rows(router_end)}"
         )
         for panel in dash["panels"]:
             sql = panel["targets"][0]["rawSql"]
             if "netmon.router_live" not in sql:
                 continue
+            heatmap = panel["type"] == "heatmap"
             sql = sql.replace("netmon.traffic_live", f"({steady})")
             sql = sql.replace("netmon.interfaces_live", f"({loopback})")
             sql = sql.replace("netmon.router_live", f"({port})")
+            sql = sql.replace("now()", f"toDateTime({now})")
+            sql = sql.replace("$__fromTime", f"toDateTime({base})")
             sql = re.sub(
                 r"\$__timeFilter\((\w+)\)",
                 rf"\1 >= toDateTime({base}) AND \1 <= toDateTime({now + 5})",
                 sql,
             )
             got = query(sql, 30)
-            title = f"{panel['title']}, netmon {lag} s behind"
-            step = 60 if panel["type"] == "heatmap" else 30
+            title = f"{panel['title']}, {case}"
             last = max(dt.datetime.fromisoformat(r["time"]) for r in got)
             last = int(last.replace(tzinfo=dt.UTC).timestamp())
-            check_eq(
-                f"{title}: no newest partial bucket", last + step <= now + 10, True
-            )
+            want = newest[0] if heatmap else newest[1]
+            check_eq(f"{title}: the newest bucket shown", last - now, want - now)
+            if heatmap and case == "netmon stopped":
+                continue  # red since
             values = {r.get("accounted", r.get("bytes_per_s")) for r in got}
-            want = {1.0} if panel["type"] == "heatmap" else {(1500 + 70 * 15) / 10}
+            want = {1.0} if heatmap else {(1500 + 70 * 15) / 10}
             check_eq(f"{title}: every bucket whole", values, want)
 
 

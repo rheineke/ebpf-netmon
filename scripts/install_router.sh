@@ -42,8 +42,9 @@ cd "$(dirname "$0")/.."
 sudo apt-get install -y -qq --no-install-recommends snmp python3-click >/dev/null
 scripts/add_netmon_user.sh >/dev/null
 echo "== Checking that the router answers netmon"
-if ! (cd / && sudo -u netmon env SNMPCONFPATH=/etc/snmp:/etc/netmon-router \
-  snmpget -t 3 -r 1 -On -Oqv "$router" .1.3.6.1.2.1.1.5.0); then
+# As the poller reads it: the login alone, and no MIBs.
+if ! (cd / && sudo -u netmon env SNMPCONFPATH=/etc/netmon-router \
+  snmpget -m '' -t 3 -r 1 -On -Oqv "$router" .1.3.6.1.2.1.1.5.0); then
   echo "$router doesn't answer with /etc/netmon-router/snmp.conf" >&2
   exit 1
 fi
