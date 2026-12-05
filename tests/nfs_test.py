@@ -6,24 +6,26 @@ On a machine with an NFS mount, from the repo root:
 
 Reads FILE_ON_NFS four times: with read() after dropping its cached pages,
 with sendfile() from the page cache, then memory-mapped and with O_DIRECT,
-each after dropping its pages again. If a writable directory is given, writes
-scratch files there three ways: write() then fsync(), stores through a
-mapping then msync(), and O_DIRECT, then five that another process writes
-too: appended to with O_APPEND, stored to through a mapping, rewritten and
-appended to with O_DIRECT while the other's pages wait, and written, or
-stored to through a mapping, while the other's pages wait, both sent by this
-process's fsync(); and twice rewritten with O_DIRECT, once cut short by a file
-size limit, while the other's pages stored through a mapping wait in a file
-already in O_DIRECT mode. It deletes them all. Passes when netmon's nfs_read and
-nfs_write for this process match the file bytes it read and wrote (read(),
-sendfile() and write(), not the mapped ones), nfs_fetched the bytes the
-server sent, the file once for each read but the cached one, and nfs_sent the
-bytes the server took for this process's writes only. This process's and the
-other's nfs_sent must also add up to what the kernel counts the server took
-on the directory's mount (serverwritebytes in /proc/self/mountstats), which
-nothing else may write to meanwhile. And NFS's own TCP, traffic to the
-server's port wherever it was moved (mostly in kernel threads), must carry
-at least the file bytes nfs_fetched and nfs_sent count, and little more.
+each after dropping its pages again; then a child, as nobody, reads this
+process's mapping of it: kernel threads must charge it the file and name its
+row nobody. If a writable directory is given, writes scratch files there
+three ways: write() then fsync(), stores through a mapping then msync(), and
+O_DIRECT, then five that another process writes too: appended to with
+O_APPEND, stored to through a mapping, rewritten and appended to with
+O_DIRECT while the other's pages wait, and written, or stored to through a
+mapping, while the other's pages wait, both sent by this process's fsync();
+and twice rewritten with O_DIRECT, once cut short by a file size limit, while
+the other's pages stored through a mapping wait in a file already in O_DIRECT
+mode. It deletes them all. Passes when netmon's nfs_read and nfs_write for
+this process match the file bytes it read and wrote (read(), sendfile() and
+write(), not the mapped ones), nfs_fetched the bytes the server sent, the
+file once for each read but the cached one, and nfs_sent the bytes the server
+took for this process's writes only. This process's and the other's nfs_sent
+must also add up to what the kernel counts the server took on the directory's
+mount (serverwritebytes in /proc/self/mountstats), which nothing else may
+write to meanwhile. And NFS's own TCP, traffic to the server's port wherever
+it was moved (mostly in kernel threads), must carry at least the file bytes
+nfs_fetched and nfs_sent count, and little more.
 
 On a kernel without the nfs:nfs_file_write tracepoint, netmon can't count
 nfs_sent, and the test says so and checks the rest.
@@ -65,6 +67,31 @@ def mmap_file(path):
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
         sum(m[i] for i in range(0, len(m), mmap.PAGESIZE))
         return len(m)
+
+
+NOBODY = 65534
+
+
+def mmap_as_nobody(path):
+    """A child, as nobody, touches every page of this process's mapping and
+    exits: it makes no NFS or socket call of its own, so kernel threads
+    charge it every byte, and must name its row. Returns its pid and the
+    bytes."""
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        pid = os.fork()
+        if pid == 0:
+            status = 1
+            try:
+                os.setgid(NOBODY)
+                os.setuid(NOBODY)
+                sum(m[i] for i in range(0, len(m), mmap.PAGESIZE))
+                status = 0
+            finally:
+                os._exit(status)
+        _, status = os.waitpid(pid, 0)
+        if status:
+            sys.exit(f"FAIL: the child reading as nobody failed ({status})")
+        return pid, len(m)
 
 
 def direct_read_file(path):
@@ -451,6 +478,8 @@ def main():
     mapped = mmap_file(path)
     drop_cache(path)
     direct = direct_read_file(path)
+    drop_cache(path)
+    nobody_pid, nobody_fetched = mmap_as_nobody(path)
     # O_DIRECT reads are read() calls too; memory-mapped ones are not.
     want = {"nfs_read": cold + warm + direct, "nfs_fetched": cold + mapped + direct}
     if directory:
@@ -504,6 +533,12 @@ def main():
     print(f"netmon counted: {counted}")
     if counted != want:
         sys.exit("FAIL: netmon disagrees with the NFS bytes moved")
+    nobody = [r for r in rows if r["pid"] == nobody_pid]
+    got = sum(r.get("nfs_fetched", 0) for r in nobody)
+    uids = sorted({r["uid"] for r in nobody})
+    print(f"child as nobody: nfs_fetched {got} of {nobody_fetched}, uid {uids}")
+    if got != nobody_fetched or uids != [NOBODY]:
+        sys.exit("FAIL: kernel threads didn't charge and name the child's row")
     if "nfs_sent" in want:
         server = written_after - written_before
         print(f"nfs_sent of the test's processes {sent_by_test}", end=", ")

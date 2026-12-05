@@ -29,20 +29,32 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define MSG_PEEK 0x2
 #define MSG_ERRQUEUE 0x2000
 
-/* Keyed by tgid. LRU so exited processes age out without user-space cleanup. */
+/*
+ * Keyed by tgid. LRU so exited processes age out without user-space cleanup.
+ * A value for each CPU, as HRT's, so threads of one process on several CPUs
+ * never contend for its counters; user space adds them up. That costs
+ * max_entries values for every CPU: about 9 MB on a Pi 4's four.
+ */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 16384);
 	__type(key, __u32);
 	__type(value, struct netmon_traffic);
 } traffic SEC(".maps");
 
 /*
- * Process tgid's counters, or NULL. A new entry is named uid and comm.
- * With refresh, so is an existing one: the owner as of now, as the process
- * may have dropped privileges, or be a new one that reused an exited one's
- * pid. Without it, from a kernel thread, the names saved earlier don't
- * replace newer ones.
+ * Process tgid's counters on this CPU, or NULL, named uid and comm if this
+ * CPU's part has no name yet. With refresh, the name is set anew: the owner
+ * as of now, as the process may have dropped privileges, or be a new one
+ * that reused an exited one's pid; user space names the row after the part
+ * named last. Without it, from a kernel thread, the names saved earlier
+ * don't replace any process's own.
+ *
+ * Only this CPU adds to its part, but the adds stay atomic (uncontended,
+ * so cheap): when the map is full, the LRU reuses an evicted entry for
+ * another process at once, zeroing every CPU's part, maybe while a program
+ * on another CPU adds to it. An atomic add then misplaces that add alone,
+ * not the part's whole count.
  */
 static __always_inline struct netmon_traffic *
 row_of(__u32 tgid, __u32 uid, const char comm[NETMON_COMM_LEN], int refresh)
@@ -50,12 +62,15 @@ row_of(__u32 tgid, __u32 uid, const char comm[NETMON_COMM_LEN], int refresh)
 	struct netmon_traffic *t = bpf_map_lookup_elem(&traffic, &tgid);
 	if (!t) {
 		struct netmon_traffic init = {};
-		init.uid = uid;
-		__builtin_memcpy(init.comm, comm, sizeof(init.comm));
 		bpf_map_update_elem(&traffic, &tgid, &init, BPF_NOEXIST);
-		return bpf_map_lookup_elem(&traffic, &tgid);
+		t = bpf_map_lookup_elem(&traffic, &tgid);
+		if (!t)
+			return 0;
 	}
-	if (refresh) {
+	if (refresh || !t->named) {
+		/* jiffies: inlined, so far cheaper than bpf_ktime_get_ns() on
+		 * every send and receive, and a new owner shows a tick late. */
+		t->named = refresh ? bpf_jiffies64() : 1;
 		t->uid = uid;
 		__builtin_memcpy(t->comm, comm, sizeof(t->comm));
 	}

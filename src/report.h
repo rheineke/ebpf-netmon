@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <ctime>
 #include <random>
 #include <string>
@@ -39,6 +40,23 @@ struct Row {
 };
 
 using Totals = std::unordered_map<unsigned int, netmon_traffic>;
+
+// One process's entry from the per-CPU map: each CPU's counts added up, and
+// the names of the CPU part named last (netmon.bpf.c's row_of()).
+template <class Cpus> netmon_traffic merge_cpus(const Cpus &cpus)
+{
+	netmon_traffic sum{};
+	for (const netmon_traffic &cpu : cpus) {
+		for (int i = 0; i < NETMON_NR_COUNTERS; ++i)
+			sum.bytes[i] += cpu.bytes[i];
+		if (cpu.named > sum.named) {
+			sum.named = cpu.named;
+			sum.uid = cpu.uid;
+			std::memcpy(sum.comm, cpu.comm, sizeof(sum.comm));
+		}
+	}
+	return sum;
+}
 
 // Walks the map with next_key(const unsigned *key, unsigned *next) and
 // lookup(unsigned key, netmon_traffic &value), which wrap

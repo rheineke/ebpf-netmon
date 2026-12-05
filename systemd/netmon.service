@@ -18,6 +18,11 @@ RestartSec=10
 # Exit 3: this kernel can't give netmon the sock tracepoints (the journal
 # says why). Retrying every 10 s won't change that.
 RestartPreventExitStatus=3
+# The kernel skips the probes of a CPU while a task there is preempted inside
+# a BPF map system call, as netmon's reads of its per-CPU map are, so busy
+# processes on that CPU go uncounted meanwhile. Being preempted less there
+# cuts that several-fold.
+Nice=-10
 StateDirectory=netmon
 # Root, for its files, but holding only what loading and attaching BPF
 # programs needs (kernel 5.8+). netmon reads process names, which any
