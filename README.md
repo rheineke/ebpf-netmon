@@ -62,9 +62,10 @@ UDP. In a container it mounts tracefs itself, which needs `--privileged`.
 
 Each process's counters are kept for each CPU, as HRT's are, so threads of
 one process moving data on several CPUs never contend for them; netmon adds
-them up when it reads them, and names a row as the CPU that counted the
-most of it. The map holds 16384 processes for each CPU: about 7 MB on a
-Pi 4's four.
+them up when it reads them, and names a row after its owner and name as of
+its last send or receive. The map holds 16384 processes, with counters for
+each CPU: about 9 MB on a Pi 4's four CPUs, and 1.8 MB more for each CPU a
+machine could have.
 
 Traffic over loopback (`127.0.0.1`, say Grafana querying ClickHouse on the
 same Pi) counts as both sent and received, as each end is a process here.

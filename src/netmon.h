@@ -29,6 +29,12 @@ enum netmon_counter {
 
 struct netmon_traffic {
 	unsigned long long bytes[NETMON_NR_COUNTERS];
+	/*
+	 * When uid and comm were last set (ns since boot): 1 if a kernel thread
+	 * set them for the process it charged, 0 if never. Each CPU keeps its
+	 * own, and user space takes the newest.
+	 */
+	unsigned long long named;
 	unsigned int uid;
 	char comm[NETMON_COMM_LEN];
 };

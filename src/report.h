@@ -42,24 +42,17 @@ struct Row {
 using Totals = std::unordered_map<unsigned int, netmon_traffic>;
 
 // One process's entry from the per-CPU map: each CPU's counts added up, and
-// the names of the CPU that counted the most bytes, of those that named it.
-// A CPU's part starts empty until a byte is counted there.
+// the names of the CPU part named last (netmon.bpf.c's row_of()).
 template <class Cpus> netmon_traffic merge_cpus(const Cpus &cpus)
 {
 	netmon_traffic sum{};
-	unsigned long long most = 0;
-	bool named = false;
 	for (const netmon_traffic &cpu : cpus) {
-		unsigned long long bytes = 0;
-		for (int i = 0; i < NETMON_NR_COUNTERS; ++i) {
+		for (int i = 0; i < NETMON_NR_COUNTERS; ++i)
 			sum.bytes[i] += cpu.bytes[i];
-			bytes += cpu.bytes[i];
-		}
-		if (cpu.comm[0] && (!named || bytes > most)) {
+		if (cpu.named > sum.named) {
+			sum.named = cpu.named;
 			sum.uid = cpu.uid;
 			std::memcpy(sum.comm, cpu.comm, sizeof(sum.comm));
-			most = bytes;
-			named = true;
 		}
 	}
 	return sum;
