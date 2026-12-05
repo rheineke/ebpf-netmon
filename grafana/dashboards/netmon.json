@@ -309,6 +309,7 @@
       "id": 2,
       "type": "timeseries",
       "title": "Network by process (top 10)",
+      "description": "Each byte once: the NFS client's file bytes count for the processes that asked for them (NFS sent, NFS fetched), taken off the kernel threads and callers that moved them on the wire; the rest of NFS's traffic (metadata calls, headers) stays with those. Rows from a netmon before nfs_moved_tx count NFS where it was moved.",
       "datasource": {
         "type": "grafana-clickhouse-datasource",
         "uid": "netmon-clickhouse"
@@ -356,7 +357,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      -- Each byte once: the NFS file bytes (nfs_sent, nfs_fetched) count for\n      -- the processes that asked, off the rows that moved them on the wire\n      -- (nfs_moved_tx, nfs_moved_rx); the rest of NFS's traffic stays there.\n      sum((tcp_tx + udp_tx + ifNull(nfs_sent - nfs_moved_tx, 0)\n        + tcp_rx + udp_rx + ifNull(nfs_fetched - nfs_moved_rx, 0)) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -365,6 +366,7 @@
       "id": 3,
       "type": "timeseries",
       "title": "Sent by process",
+      "description": "Each byte once: the NFS client's file bytes count for the processes that asked for them (NFS sent, NFS fetched), taken off the kernel threads and callers that moved them on the wire; the rest of NFS's traffic (metadata calls, headers) stays with those. Rows from a netmon before nfs_moved_tx count NFS where it was moved.",
       "datasource": {
         "type": "grafana-clickhouse-datasource",
         "uid": "netmon-clickhouse"
@@ -412,7 +414,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((tcp_tx + udp_tx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      -- Each byte once: the NFS file bytes (nfs_sent, nfs_fetched) count for\n      -- the processes that asked, off the rows that moved them on the wire\n      -- (nfs_moved_tx, nfs_moved_rx); the rest of NFS's traffic stays there.\n      sum((tcp_tx + udp_tx + ifNull(nfs_sent - nfs_moved_tx, 0)) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -421,6 +423,7 @@
       "id": 4,
       "type": "timeseries",
       "title": "Received by process",
+      "description": "Each byte once: the NFS client's file bytes count for the processes that asked for them (NFS sent, NFS fetched), taken off the kernel threads and callers that moved them on the wire; the rest of NFS's traffic (metadata calls, headers) stays with those. Rows from a netmon before nfs_moved_tx count NFS where it was moved.",
       "datasource": {
         "type": "grafana-clickhouse-datasource",
         "uid": "netmon-clickhouse"
@@ -468,7 +471,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      sum((tcp_rx + udp_rx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, comm, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, comm, bytes,\n    dense_rank() OVER (ORDER BY total DESC, comm) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, comm,\n      -- Each byte once: the NFS file bytes (nfs_sent, nfs_fetched) count for\n      -- the processes that asked, off the rows that moved them on the wire\n      -- (nfs_moved_tx, nfs_moved_rx); the rest of NFS's traffic stays there.\n      sum((tcp_rx + udp_rx + ifNull(nfs_fetched - nfs_moved_rx, 0)) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY comm) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, comm\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -703,6 +706,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "Network by user id",
+      "description": "Each byte once: the NFS client's file bytes count for the processes that asked for them (NFS sent, NFS fetched), taken off the kernel threads and callers that moved them on the wire; the rest of NFS's traffic (metadata calls, headers) stays with those. Rows from a netmon before nfs_moved_tx count NFS where it was moved.",
       "datasource": {
         "type": "grafana-clickhouse-datasource",
         "uid": "netmon-clickhouse"
@@ -750,7 +754,7 @@
           "editorType": "sql",
           "format": 0,
           "queryType": "timeseries",
-          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, `toString(uid)`, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, `toString(uid)`, bytes,\n    dense_rank() OVER (ORDER BY total DESC, `toString(uid)`) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, toString(uid),\n      sum((tcp_tx + tcp_rx + udp_tx + udp_rx) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY toString(uid)) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, toString(uid)\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
+          "rawSql": "WITH\n  -- Whole 10 s reports per bucket, or a 15 s bucket swings by a third.\n  intDiv($__interval_s + 9, 10) * 10 AS step\nSELECT time, `toString(uid)`, bytes / step AS bytes_per_s\nFROM (\n  -- The top 10 in range, from one read of the view: each bucket's bytes,\n  -- ranked by their total over the range, of those that moved any.\n  SELECT time, `toString(uid)`, bytes,\n    dense_rank() OVER (ORDER BY total DESC, `toString(uid)`) AS rank\n  FROM (\n    SELECT toStartOfInterval(toDateTime(ts), toIntervalSecond(step)) AS time, toString(uid),\n      -- Each byte once: the NFS file bytes (nfs_sent, nfs_fetched) count for\n      -- the processes that asked, off the rows that moved them on the wire\n      -- (nfs_moved_tx, nfs_moved_rx); the rest of NFS's traffic stays there.\n      sum((tcp_tx + udp_tx + ifNull(nfs_sent - nfs_moved_tx, 0)\n        + tcp_rx + udp_rx + ifNull(nfs_fetched - nfs_moved_rx, 0)) * scale) AS bytes,\n      sum(bytes) OVER (PARTITION BY toString(uid)) AS total\n    FROM netmon.traffic_live\n    WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n    GROUP BY time, toString(uid)\n  )\n  WHERE total > 0\n)\nWHERE rank <= 10\nORDER BY time"
         }
       ],
       "interval": "10s"
@@ -759,6 +763,7 @@
       "id": 8,
       "type": "table",
       "title": "Top processes in range",
+      "description": "Each byte once: the NFS client's file bytes count for the processes that asked for them (NFS sent, NFS fetched), taken off the kernel threads and callers that moved them on the wire; the rest of NFS's traffic (metadata calls, headers) stays with those. Rows from a netmon before nfs_moved_tx count NFS where it was moved.",
       "datasource": {
         "type": "grafana-clickhouse-datasource",
         "uid": "netmon-clickhouse"
@@ -801,7 +806,7 @@
           "editorType": "sql",
           "format": 1,
           "queryType": "table",
-          "rawSql": "SELECT host, comm, uniqExact(pid) AS pids,\n  sum((tcp_tx + udp_tx) * scale) AS sent, sum((tcp_rx + udp_rx) * scale) AS received,\n  sum(nfs_read * scale) AS nfs_read, sum(nfs_write * scale) AS nfs_written,\n  sum(nfs_fetched * scale) AS nfs_fetched, sum(nfs_sent * scale) AS nfs_sent\nFROM netmon.traffic_live WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\nGROUP BY host, comm ORDER BY sent + received + greatest(nfs_read, ifNull(nfs_fetched, 0))\n  + greatest(nfs_written, ifNull(nfs_sent, 0)) DESC LIMIT 50"
+          "rawSql": "SELECT host, comm, uniqExact(pid) AS pids,\n  -- Each byte once, as in the panels above; t. for the columns, as\n  -- aliases below have their names.\n  sum((tcp_tx + udp_tx + ifNull(t.nfs_sent - nfs_moved_tx, 0)) * scale) AS sent,\n  sum((tcp_rx + udp_rx + ifNull(t.nfs_fetched - nfs_moved_rx, 0)) * scale)\n    AS received,\n  sum(nfs_read * scale) AS nfs_read, sum(nfs_write * scale) AS nfs_written,\n  sum(nfs_fetched * scale) AS nfs_fetched, sum(nfs_sent * scale) AS nfs_sent\nFROM netmon.traffic_live AS t WHERE host IN (${host:singlequote}) AND $__timeFilter(ts)\n-- And the NFS file bytes that sent and received leave out: reads from the\n-- page cache, and all of them in rows from before nfs_moved_tx.\nGROUP BY host, comm ORDER BY sent + received\n  + sum((greatest(t.nfs_read, ifNull(t.nfs_fetched, 0))\n    - if(t.nfs_moved_rx IS NULL, 0, ifNull(t.nfs_fetched, 0))\n    + greatest(t.nfs_write, ifNull(t.nfs_sent, 0))\n    - if(t.nfs_moved_tx IS NULL, 0, ifNull(t.nfs_sent, 0))) * scale) DESC LIMIT 50"
         }
       ]
     }

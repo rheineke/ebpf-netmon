@@ -218,6 +218,13 @@ jobs:
           mkdir -p build
           docker cp "$id:/usr/local/bin/netmon" build/netmon
           docker rm "$id"
+          # A build older than src/ isn't installed.
+          touch -d 2000-01-01 build/netmon
+          if scripts/install_service.sh 2>stale.log; then
+            echo "FAIL: installed a build older than src/"; exit 1
+          fi
+          grep -q "older than src/" stale.log
+          touch build/netmon
           scripts/install_service.sh
           python3 tests/service_test.py
       # A loopback NFS export on the runner.
@@ -256,6 +263,20 @@ jobs:
           if logged 'not attaching tracepoint/nfs'; then
             echo "FAIL: this kernel's NFS tracepoints have another layout"; exit 1
           fi
+      # NFS on a port of its own (port=), which netmon reads from the mounts:
+      # its TCP must still carry the file bytes, or they count twice.
+      - name: NFS on another port
+        run: |
+          set -o pipefail
+          echo "tcp 20490" | sudo tee /proc/fs/nfsd/portlist >/dev/null
+          sudo mkdir -p /mnt/nfstest20490
+          sudo mount -t nfs4 -o port=20490,nosharecache 127.0.0.1:/srv/nfstest /mnt/nfstest20490
+          grep " /mnt/nfstest20490 " /proc/self/mountinfo
+          docker run --rm --privileged --pid=host -v /mnt/nfstest20490:/mnt/nfstest20490 \
+            --entrypoint python3 ebpf-netmon:test \
+            tests/nfs_test.py /mnt/nfstest20490/sample.bin 2>&1 | tee nfs_port.log
+          grep -q "NFS servers' ports: 2049 20490" nfs_port.log \
+            || { echo "FAIL: netmon didn't log port 20490"; exit 1; }
       # Many READs in flight: with a 4 KiB rsize, one 48 MiB O_DIRECT read
       # starts 12288, near the 16384 netmon tracks.
       - name: NFS READs in flight

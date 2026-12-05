@@ -21,7 +21,9 @@ server sent, the file once for each read but the cached one, and nfs_sent the
 bytes the server took for this process's writes only. This process's and the
 other's nfs_sent must also add up to what the kernel counts the server took
 on the directory's mount (serverwritebytes in /proc/self/mountstats), which
-nothing else may write to meanwhile.
+nothing else may write to meanwhile. And NFS's own TCP, traffic to the
+server's port wherever it was moved (mostly in kernel threads), must carry
+at least the file bytes nfs_fetched and nfs_sent count, and little more.
 
 On a kernel without the nfs:nfs_file_write tracepoint, netmon can't count
 nfs_sent, and the test says so and checks the rest.
@@ -365,6 +367,69 @@ def direct_in_direct_mode(directory, cut_short):
         os.unlink(path)
 
 
+def check_nfs_tcp(rows, sent_counted):
+    """NFS's own TCP is part of each row's TCP, and over every row, carries
+    what nfs_fetched and nfs_sent count, plus RPC headers and the other
+    calls: within 5% and 4 MiB."""
+    names = ("nfs_tcp_tx", "nfs_tcp_rx", "nfs_fetched", "nfs_sent")
+    total = dict.fromkeys(names, 0)
+    for row in rows:
+        for k in names:
+            total[k] += row.get(k) or 0
+        if row["nfs_tcp_tx"] > row["tcp_tx"] or row["nfs_tcp_rx"] > row["tcp_rx"]:
+            sys.exit(f"FAIL: NFS's TCP over the row's TCP: {row}")
+    print(f"NFS's TCP and the file bytes, all processes: {total}")
+    pairs = [("nfs_tcp_rx", "nfs_fetched")]
+    if sent_counted:
+        pairs.append(("nfs_tcp_tx", "nfs_sent"))
+    for wire, files in pairs:
+        if not total[files] <= total[wire] <= total[files] * 1.05 + (4 << 20):
+            sys.exit(f"FAIL: {wire} doesn't carry {files}")
+    check_nfs_moved(rows, sent_counted)
+
+
+def check_nfs_moved(rows, sent_counted):
+    """Each report moves its file bytes off the rows that carried them on the
+    wire (nfs_moved_rx, nfs_moved_tx): all of them, or if fewer, its wire
+    bytes plus those earlier reports left unmoved (a READ or WRITE's file
+    bytes can come a report or more after its wire bytes), to within a byte
+    a row and way (each share is rounded down). A row moves no more than its
+    own NFS TCP and file bytes, and none where netmon doesn't count the file
+    bytes (rows without nfs_fetched or nfs_sent). So the panels' sum, TCP
+    less the moved bytes plus the file bytes, counts each byte once."""
+    reports = {}
+    for row in rows:
+        reports.setdefault(row["ts"], []).append(row)
+    moved = dict.fromkeys(("rx", "tx"), 0)
+    twice = dict.fromkeys(("rx", "tx"), 0)
+    left = dict.fromkeys(("rx", "tx"), 0)
+    last = max(reports)
+    for ts, report in sorted(reports.items()):
+        for way, files in (("rx", "nfs_fetched"), ("tx", "nfs_sent")):
+            wire = sum(r[f"nfs_tcp_{way}"] for r in report)
+            file = sum(r.get(files, 0) for r in report)
+            got = sum(r[f"nfs_moved_{way}"] for r in report)
+            over = [
+                r
+                for r in report
+                if r[f"nfs_moved_{way}"] > r[f"nfs_tcp_{way}"] + r.get(files, 0)
+            ]
+            if over:
+                sys.exit(f"FAIL: nfs_moved_{way} over the row's NFS bytes: {over[0]}")
+            want = min(file, wire + left[way])
+            # The last, a stop's, can share its second with the report before,
+            # and two reports can move less than their sums would.
+            least = want - 2 * len(report) + 1 if ts != last else 0
+            if not least <= got <= want:
+                sys.exit(f"FAIL: report {ts} moved {got} {way}, want {want}")
+            left[way] += wire - want
+            moved[way] += got
+            twice[way] += file - got
+    print(f"NFS moved, all reports: {moved}; file bytes not moved: {twice}")
+    if not moved["rx"] or (sent_counted and not moved["tx"]):
+        sys.exit("FAIL: no NFS bytes moved")
+
+
 def main():
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
@@ -428,8 +493,9 @@ def main():
         want.pop("nfs_sent", None)
     counted = dict.fromkeys(want, 0)
     sent_by_test = 0
-    for line in out.splitlines():
-        row = json.loads(line)
+    rows = [json.loads(line) for line in out.splitlines()]
+    check_nfs_tcp(rows, "nfs_sent" in want)
+    for row in rows:
         if row["pid"] in OTHERS + [os.getpid()]:
             sent_by_test += row.get("nfs_sent", 0)  # left out while not counted
         if row["pid"] == os.getpid():

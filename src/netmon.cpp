@@ -1,4 +1,5 @@
 // netmon: print per-process TCP/UDP/NFS bytes every interval, like top.
+#include <arpa/inet.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <getopt.h>
@@ -29,8 +30,9 @@
 #include "layouts.h"
 #include "netmon.h"
 #include "netmon.skel.h"
-#include "priority_sample.h"
+#include "notify.h"
 #include "report.h"
+#include "sock_layout.h"
 #include "tracefs.h"
 
 namespace {
@@ -154,25 +156,6 @@ std::vector<Row> collect_map(int map_fd, Totals &prev, bool use_proc)
 		prev);
 }
 
-// Keeps opts.sample rows, weighted by total bytes, and sets each row's scale.
-std::vector<Row> sample_rows(std::vector<Row> rows, size_t k,
-			     std::mt19937_64 &rng)
-{
-	std::vector<double> weights;
-	weights.reserve(rows.size());
-	for (const Row &r : rows)
-		weights.push_back(static_cast<double>(r.total()));
-	std::vector<Row> kept;
-	for (const PrioritySample &s : priority_sample(weights, k, rng)) {
-		kept.push_back(std::move(rows[s.index]));
-		kept.back().scale = s.scale;
-	}
-	std::sort(kept.begin(), kept.end(), [](const Row &a, const Row &b) {
-		return a.total() * a.scale > b.total() * b.scale;
-	});
-	return kept;
-}
-
 size_t rows_to_print(const std::vector<Row> &rows, const Options &opts)
 {
 	if (opts.sample || !opts.top)
@@ -211,15 +194,17 @@ void print_table(const std::vector<Row> &rows, const Options &opts,
 	std::fflush(stdout);
 }
 
-// Returns false if the write failed, e.g. the disk is full. Without sent,
-// rows leave out nfs_sent, which netmon isn't counting: null, not 0.
+// Returns false if the write failed, e.g. the disk is full. Without fetched
+// or sent, rows leave out nfs_fetched or nfs_sent, which netmon isn't
+// counting: null, not 0.
 bool print_json(std::FILE *out, std::time_t ts, const std::string &host,
 		const std::vector<Row> &rows, const Options &opts,
-		int interval_s, bool sent)
+		int interval_s, bool fetched, bool sent)
 {
 	size_t n = rows_to_print(rows, opts);
 	for (size_t i = 0; i < n; ++i)
-		std::fputs(json_row(ts, host, interval_s, rows[i], sent)
+		std::fputs(json_row(ts, host, interval_s, rows[i], fetched,
+				    sent)
 				   .c_str(),
 			   out);
 	return std::fflush(out) == 0 && !std::ferror(out);
@@ -532,6 +517,15 @@ public:
 		unmatched_ = sum;
 	}
 
+	// Whether netmon counts nfs_fetched: nfs_readpage_done is attached.
+	bool counts_fetched() const
+	{
+		for (const Probe &p : probes_)
+			if (p.link && p.layout.event == "nfs_readpage_done")
+				return true;
+		return false;
+	}
+
 	// Whether netmon counts nfs_sent: nfs_writeback_done is attached, which
 	// it is only with nfs_file_write there.
 	bool counts_sent() const
@@ -633,12 +627,42 @@ private:
 	int quiet_reports_ = 0;  // reports before logging unmatched replies
 };
 
+// Tells netmon.bpf.c the NFS servers' ports besides 2049 that the host's
+// mounts name (port=), as they come and go.
+class NfsPorts {
+public:
+	explicit NfsPorts(netmon_bpf *skel) : skel_(skel) {}
+
+	void update()
+	{
+		// pid 1's mounts: the host's under systemd, or in a container
+		// sharing the host's pid namespace (--pid=host).
+		std::ifstream mountinfo("/proc/1/mountinfo");
+		auto ports = nfs_server_ports(mountinfo);
+		if (ports == ports_)
+			return;
+		for (int i = 0; i < NETMON_NFS_PORTS; ++i)
+			skel_->bss->nfs_ports[i] =
+				i < static_cast<int>(ports.size())
+					? htons(ports[i])
+					: 0;
+		std::fputs(nfs_ports_line(ports).c_str(), stderr);
+		ports_ = std::move(ports);
+	}
+
+private:
+	netmon_bpf *skel_;
+	std::vector<unsigned short> ports_;
+};
+
 int run(netmon_bpf *skel, const Options &opts)
 {
 	Probes probes(skel);
 	if (int status = probes.attach_required())
 		return status;
 	probes.attach_optional(false);
+	NfsPorts nfs_ports(skel);
+	nfs_ports.update();
 
 	std::signal(SIGINT, on_signal);
 	std::signal(SIGTERM, on_signal);
@@ -650,10 +674,15 @@ int run(netmon_bpf *skel, const Options &opts)
 	// first report covers a whole interval; files count from the start.
 	if (!opts.json)
 		sleep_to_boundary(opts.interval_s);
-	collect_map(map_fd, prev, use_proc);
 	std::optional<InterfaceLog> interfaces;
 	if (!opts.out_dir.empty())
 		interfaces.emplace(opts.out_dir);
+	collect_map(map_fd, prev, use_proc);
+	// Counting: under systemd (Type=notify), `systemctl start` returns now.
+	if (!notify_ready(std::getenv("NOTIFY_SOCKET")))
+		std::fprintf(stderr,
+			     "netmon: couldn't tell systemd it is ready\n");
+	NfsCarry nfs_carry;
 	std::mt19937_64 rng(std::random_device{}());
 	const std::string host = host_name();
 	HourlyFiles files(opts.out_dir);
@@ -668,6 +697,7 @@ int run(netmon_bpf *skel, const Options &opts)
 		std::time_t due = sleep_to_boundary(opts.interval_s);
 		if (Clock::now() - last_retry >= std::chrono::minutes(1)) {
 			probes.attach_optional(true);
+			nfs_ports.update();
 			last_retry = Clock::now();
 		}
 		probes.report_missed();
@@ -687,8 +717,8 @@ int run(netmon_bpf *skel, const Options &opts)
 		auto rows = collect_map(map_fd, prev, use_proc);
 		int interval_s = interval_seconds(Clock::now() - last_report);
 		last_report = Clock::now();
-		if (opts.sample)
-			rows = sample_rows(std::move(rows), opts.sample, rng);
+		rows = report_rows(std::move(rows), nfs_carry, opts.sample,
+				   rng);
 		if (!opts.json) {
 			print_table(rows, opts, interval_s);
 			continue;
@@ -698,6 +728,7 @@ int run(netmon_bpf *skel, const Options &opts)
 		std::FILE *out = opts.out_dir.empty() ? stdout : files.at(ts);
 		if (!out ||
 		    !print_json(out, ts, host, rows, opts, interval_s,
+				probes.counts_fetched(),
 				probes.counts_sent()) ||
 		    (interfaces && !interfaces->write(ts, host, interval_s))) {
 			std::fprintf(stderr, "netmon: write failed\n");
@@ -717,10 +748,22 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
-	netmon_bpf *skel = netmon_bpf__open_and_load();
+	netmon_bpf *skel = netmon_bpf__open();
 	if (!skel) {
+		std::fprintf(stderr, "netmon: failed to open BPF program\n");
+		return 1;
+	}
+	// Without BTF, as on a Pi, netmon.bpf.c's own offset, unchanged since
+	// 2010: libbpf's warnings about it would only alarm.
+	libbpf_print_fn_t old_print = libbpf_set_print(quiet_print);
+	auto offset = kernel_sock_dport_offset();
+	libbpf_set_print(old_print);
+	if (offset)
+		skel->rodata->sk_dport_offset = *offset;
+	if (netmon_bpf__load(skel)) {
 		std::fprintf(stderr, "netmon: failed to load BPF program "
 				     "(run as root?)\n");
+		netmon_bpf__destroy(skel);
 		return 1;
 	}
 	int rc = run(skel, opts);

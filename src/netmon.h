@@ -12,8 +12,20 @@ enum netmon_counter {
 	NETMON_NFS_WRITE,
 	NETMON_NFS_FETCHED, /* file bytes the NFS server sent; see netmon.bpf.c */
 	NETMON_NFS_SENT, /* file bytes the NFS server took; see netmon.bpf.c */
+	/*
+	 * The NFS client's own TCP traffic, to an NFS server's port (2049, or
+	 * another a mount names): part of TCP_TX and TCP_RX, counted again
+	 * apart, as NFS_SENT and NFS_FETCHED charge some of it, the file
+	 * bytes, to the processes that asked for them (report.h). Not in a
+	 * row's total.
+	 */
+	NETMON_NFS_TCP_TX,
+	NETMON_NFS_TCP_RX,
 	NETMON_NR_COUNTERS,
 };
+
+/* NFS servers' ports besides 2049 that netmon.bpf.c tells apart. */
+#define NETMON_NFS_PORTS 8
 
 struct netmon_traffic {
 	unsigned long long bytes[NETMON_NR_COUNTERS];
