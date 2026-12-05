@@ -301,9 +301,10 @@ def mptcp():
 
 @scenario
 def contended():
-    """Two threads for each CPU, each sending and receiving datagrams at
-    once: counts that other CPUs add to as well must lose none."""
-    threads, rounds = 2 * len(os.sched_getaffinity(0)), 20_000
+    """Two threads for each CPU, up to 16, each sending and receiving
+    datagrams at once: counts that other CPUs add to as well must lose none.
+    The threads take turns (Python's lock), so more would only take longer."""
+    threads, rounds = min(2 * len(os.sched_getaffinity(0)), 16), 20_000
 
     def pair():
         rx, tx, to = udp_pair()

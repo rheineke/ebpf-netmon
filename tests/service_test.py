@@ -1,8 +1,9 @@
 """Checks the netmon service as scripts/install_service.sh installs it: it
-runs sandboxed with only CAP_BPF and CAP_PERFMON, is started only once it
-counts (Type=notify), and its hourly files count this process's traffic
-exactly, sent at once. Its private network has only a loopback, yet
-its interface files count the host's: lo carried this process's traffic.
+runs sandboxed with only CAP_BPF and CAP_PERFMON, at nice -10 (preempted
+less inside its map reads), is started only once it counts (Type=notify),
+and its hourly files count this process's traffic exactly, sent at once.
+Its private network has only a loopback, yet its interface files count the
+host's: lo carried this process's traffic.
 Needs systemd and sudo; CI runs it:
 
   scripts/install_service.sh && python3 tests/service_test.py
@@ -104,6 +105,10 @@ def main():
     if show("Type") != "notify":
         fail(f"Type={show('Type')}, want notify")
     print("ok  : Type=notify: started once its probes count")
+    nice = os.getpriority(os.PRIO_PROCESS, int(show("MainPID")))
+    if nice != -10:
+        fail(f"nice {nice}, want -10")
+    print("ok  : nice -10")
 
     start = time.time()
     want = move_traffic()

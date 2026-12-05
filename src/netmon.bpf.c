@@ -68,7 +68,9 @@ row_of(__u32 tgid, __u32 uid, const char comm[NETMON_COMM_LEN], int refresh)
 			return 0;
 	}
 	if (refresh || !t->named) {
-		t->named = refresh ? bpf_ktime_get_ns() : 1;
+		/* jiffies: inlined, so far cheaper than bpf_ktime_get_ns() on
+		 * every send and receive, and a new owner shows a tick late. */
+		t->named = refresh ? bpf_jiffies64() : 1;
 		t->uid = uid;
 		__builtin_memcpy(t->comm, comm, sizeof(t->comm));
 	}

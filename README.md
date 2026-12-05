@@ -88,10 +88,13 @@ uncounted. netmon reads the kernel's count of these and logs `netmon:
 kretprobe/nfs_file_read missed N calls`. The kernel also skips every kprobe
 and tracepoint program that fires on a CPU while a task there is in a BPF
 map system call, netmon's own reads of its maps included; netmon logs those
-too (`skipped N calls`). On a Pi 4 that's about a hundred calls a day, out
-of millions, but a program hammering BPF maps can make it thousands a
-second. Probes that can't attach, such as NFS before the `nfs` module loads
-at the first mount, are retried every minute. An NFS tracepoint whose layout
+too (`skipped N calls`). If such a task is preempted, the probes of its CPU
+stay off until it runs again, so the service runs at nice -10: with every
+CPU busy, a read of a full map on a Pi 4 skips about 300 calls, against
+2,900 at nice 0. On a Pi 4 that's about a hundred calls a day, out of
+millions, but a program hammering BPF maps can make it thousands a second.
+Probes that can't attach, such as NFS before the `nfs` module loads at the
+first mount, are retried every minute. An NFS tracepoint whose layout
 differs from the one netmon was built for isn't attached, nor its partner,
 and netmon says so; the rest still count. While netmon runs, its NFS
 tracepoints hold the `nfs` module, so `modprobe -r nfs` fails until it stops
