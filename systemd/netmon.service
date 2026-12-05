@@ -5,6 +5,10 @@ Description=netmon per-process network byte counts
 After=network.target
 
 [Service]
+# Ready once its probes are attached and it counts (READY=1), so
+# `systemctl start` returns then, and traffic from then on is reported.
+Type=notify
+NotifyAccess=main
 # -w: a Pi has no clock battery, so it boots with the last shutdown's time.
 # Hold reports until NTP sets the clock, for at most 5 minutes; nothing is
 # lost meanwhile.

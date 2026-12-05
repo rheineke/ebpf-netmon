@@ -4,12 +4,14 @@
  * NFS file bytes the server sent for each process's reads and took for its
  * writes.
  *
- * Nothing here reads kernel structs, only tracepoint records, integer return
- * values and process ids, so this needs no CO-RE and no kernel BTF.
- * Raspberry Pi kernels ship without /sys/kernel/btf/vmlinux.
+ * It reads tracepoint records, integer return values and process ids, and of
+ * kernel structs only a socket's remote port, at an offset user space gives
+ * it, so this needs no CO-RE and no kernel BTF. Raspberry Pi kernels ship
+ * without /sys/kernel/btf/vmlinux.
  */
 #include <linux/bpf.h>
 #include <linux/ptrace.h>
+#include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 
@@ -36,16 +38,14 @@ struct {
 } traffic SEC(".maps");
 
 /*
- * Adds bytes to process tgid's counter. A new entry is named uid and comm.
+ * Process tgid's counters, or NULL. A new entry is named uid and comm.
  * With refresh, so is an existing one: the owner as of now, as the process
  * may have dropped privileges, or be a new one that reused an exited one's
  * pid. Without it, from a kernel thread, the names saved earlier don't
  * replace newer ones.
  */
-static __always_inline int add_bytes(__u32 tgid, __u32 uid,
-				     const char comm[NETMON_COMM_LEN],
-				     enum netmon_counter counter, long bytes,
-				     int refresh)
+static __always_inline struct netmon_traffic *
+row_of(__u32 tgid, __u32 uid, const char comm[NETMON_COMM_LEN], int refresh)
 {
 	struct netmon_traffic *t = bpf_map_lookup_elem(&traffic, &tgid);
 	if (!t) {
@@ -53,15 +53,34 @@ static __always_inline int add_bytes(__u32 tgid, __u32 uid,
 		init.uid = uid;
 		__builtin_memcpy(init.comm, comm, sizeof(init.comm));
 		bpf_map_update_elem(&traffic, &tgid, &init, BPF_NOEXIST);
-		t = bpf_map_lookup_elem(&traffic, &tgid);
-		if (!t)
-			return 0;
-	} else if (refresh) {
+		return bpf_map_lookup_elem(&traffic, &tgid);
+	}
+	if (refresh) {
 		t->uid = uid;
 		__builtin_memcpy(t->comm, comm, sizeof(t->comm));
 	}
-	__sync_fetch_and_add(&t->bytes[counter], bytes);
+	return t;
+}
+
+/* Adds bytes to process tgid's counter, as row_of() names it. */
+static __always_inline int add_bytes(__u32 tgid, __u32 uid,
+				     const char comm[NETMON_COMM_LEN],
+				     enum netmon_counter counter, long bytes,
+				     int refresh)
+{
+	struct netmon_traffic *t = row_of(tgid, uid, comm, refresh);
+	if (t)
+		__sync_fetch_and_add(&t->bytes[counter], bytes);
 	return 0;
+}
+
+/* The counters of the process running now, or NULL. */
+static __always_inline struct netmon_traffic *current_row(void)
+{
+	char comm[NETMON_COMM_LEN];
+	bpf_get_current_comm(comm, sizeof(comm));
+	return row_of(bpf_get_current_pid_tgid() >> 32,
+		      (__u32)bpf_get_current_uid_gid(), comm, 1);
 }
 
 /* Charges bytes to the process running now. */
@@ -70,16 +89,47 @@ static __always_inline int account(enum netmon_counter counter, long bytes)
 	if (bytes <= 0)
 		return 0;
 
-	char comm[NETMON_COMM_LEN];
-	bpf_get_current_comm(comm, sizeof(comm));
-	return add_bytes(bpf_get_current_pid_tgid() >> 32,
-			 (__u32)bpf_get_current_uid_gid(), comm, counter, bytes,
-			 1);
+	struct netmon_traffic *t = current_row();
+	if (t)
+		__sync_fetch_and_add(&t->bytes[counter], bytes);
+	return 0;
+}
+
+/*
+ * Where a socket keeps its remote port (struct sock_common's skc_dport, in
+ * network byte order), from the start of struct sock: byte 12 since 2010.
+ * netmon.cpp sets it from the kernel's BTF when there is any.
+ */
+const volatile __u32 sk_dport_offset = 12;
+#define NFS_PORT 2049
+
+/*
+ * Other ports the NFS mounts name (port=), in network byte order, 0 for
+ * none: netmon.cpp writes them as mounts come and go.
+ */
+__u16 nfs_ports[NETMON_NFS_PORTS];
+
+/* Whether sk is connected to an NFS server's port. */
+static __always_inline int to_nfs_server(unsigned long long sk)
+{
+	__u16 dport = 0;
+
+	if (bpf_probe_read_kernel(&dport, sizeof(dport),
+				  (const void *)(sk + sk_dport_offset)) ||
+	    !dport)
+		return 0;
+	if (dport == bpf_htons(NFS_PORT))
+		return 1;
+	for (int i = 0; i < NETMON_NFS_PORTS; ++i)
+		if (dport == nfs_ports[i])
+			return 1;
+	return 0;
 }
 
 static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 					enum netmon_counter tcp,
-					enum netmon_counter udp)
+					enum netmon_counter udp,
+					enum netmon_counter nfs_tcp)
 {
 	if (m->family != AF_INET && m->family != AF_INET6)
 		return 0;
@@ -87,8 +137,23 @@ static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 	 * An MPTCP socket's subflows are TCP sockets the kernel drives
 	 * itself, without sock_sendmsg(), so its bytes count once, here.
 	 */
-	if (m->protocol == IPPROTO_TCP || m->protocol == IPPROTO_MPTCP)
-		return account(tcp, m->ret);
+	if (m->protocol == IPPROTO_TCP || m->protocol == IPPROTO_MPTCP) {
+		if (m->ret <= 0)
+			return 0;
+		struct netmon_traffic *t = current_row();
+		if (!t)
+			return 0;
+		__sync_fetch_and_add(&t->bytes[tcp], m->ret);
+		/*
+		 * The NFS client's own requests and replies, mostly sent and
+		 * received by kernel threads: counted again apart, in the same
+		 * row, as NFS_SENT and NFS_FETCHED charge their file bytes to
+		 * the processes that asked for them.
+		 */
+		if (m->protocol == IPPROTO_TCP && to_nfs_server(m->sk))
+			__sync_fetch_and_add(&t->bytes[nfs_tcp], m->ret);
+		return 0;
+	}
 	if (m->protocol == IPPROTO_UDP || m->protocol == IPPROTO_UDPLITE)
 		return account(udp, m->ret);
 	return 0;
@@ -106,7 +171,7 @@ static __always_inline int account_sock(const struct netmon_sock_msg_length *m,
 SEC("tracepoint/sock/sock_send_length")
 int sock_send_length(const struct netmon_sock_msg_length *m)
 {
-	return account_sock(m, NETMON_TCP_TX, NETMON_UDP_TX);
+	return account_sock(m, NETMON_TCP_TX, NETMON_UDP_TX, NETMON_NFS_TCP_TX);
 }
 
 SEC("tracepoint/sock/sock_recv_length")
@@ -115,7 +180,7 @@ int sock_recv_length(const struct netmon_sock_msg_length *m)
 	/* A peek leaves the bytes for the read that follows. */
 	if (m->flags & (MSG_PEEK | MSG_ERRQUEUE))
 		return 0;
-	return account_sock(m, NETMON_TCP_RX, NETMON_UDP_RX);
+	return account_sock(m, NETMON_TCP_RX, NETMON_UDP_RX, NETMON_NFS_TCP_RX);
 }
 
 /*

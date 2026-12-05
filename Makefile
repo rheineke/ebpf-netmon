@@ -32,10 +32,11 @@ HEADERS := $(wildcard src/*.h)
 $(BUILD)/netmon: src/netmon.cpp $(HEADERS) $(BUILD)/netmon.skel.h
 	$(CXX) -std=c++20 $(CXXFLAGS) -I$(BUILD) -Isrc $< -o $@ $(LDLIBS)
 
-# Unit tests for the user-space code; no BPF or root needed.
+# Unit tests for the user-space code; no BPF or root needed. Linked with
+# libbpf for its BTF parser (sock_layout_test).
 UNIT_TESTS := $(patsubst tests/%.cpp,$(BUILD)/%,$(wildcard tests/*_test.cpp))
 $(BUILD)/%_test: tests/%_test.cpp $(HEADERS) | $(BUILD)
-	$(CXX) -std=c++20 $(CXXFLAGS) -Isrc $< -o $@
+	$(CXX) -std=c++20 $(CXXFLAGS) -Isrc $< -o $@ $(LDLIBS)
 
 test: $(UNIT_TESTS)
 	set -e; for t in $^; do $$t; done

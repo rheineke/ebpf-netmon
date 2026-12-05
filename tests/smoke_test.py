@@ -7,16 +7,21 @@ Each scenario runs in a process of its own and returns the bytes it moved,
 and netmon's TCP and UDP counts for that pid must match them exactly. The
 scenarios are the ways a probe can miscount: reads that sleep part way
 (MSG_WAITALL), peeks, an IPv6 socket sending to an IPv4 address, splice(),
-MPTCP, and many threads blocked in the kernel while others move data.
+MPTCP, and many threads blocked in the kernel while others move data. A
+connection to port 2049, an NFS server's, must count its client's bytes,
+and no others, as NFS's TCP too.
 netmon mounts tracefs itself in a container, so this test doesn't.
 """
 
 import ctypes
+import errno
+import fcntl
 import glob
 import json
 import os
 import platform
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,7 +30,7 @@ import time
 
 # Not the NFS counters: tests/nfs_test.py checks those, and a clone on NFS
 # reads this script over NFS.
-COUNTERS = ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx")
+COUNTERS = ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx", "nfs_tcp_tx", "nfs_tcp_rx")
 PARKED = 12  # threads blocked in the kernel at once
 ODD_NAME = 'q"b\\\x01z'  # a process name with every byte JSON must escape
 SCENARIOS = {}
@@ -76,6 +81,63 @@ def tcp():
     client, conn = tcp_pair()
     got = send_and_drain(client, conn, 4 << 20)
     return {"tcp_tx": 4 << 20, "tcp_rx": got}
+
+
+def own_network():
+    """Moves this process to a network namespace of its own, with lo up, if
+    it may. Returns whether it did."""
+    try:
+        os.unshare(os.CLONE_NEWNET)
+    except (AttributeError, OSError):
+        return False
+    siocgifflags, siocsifflags, iff_up = 0x8913, 0x8914, 0x1
+    with socket.socket() as s:
+        ifreq = struct.pack("16sH22x", b"lo", 0)
+        flags = struct.unpack("16sH22x", fcntl.ioctl(s, siocgifflags, ifreq))[1]
+        fcntl.ioctl(s, siocsifflags, struct.pack("16sH22x", b"lo", flags | iff_up))
+    return True
+
+
+@scenario
+def nfs_port():
+    """Both ends of a connection to port 2049: only the client's bytes are
+    NFS's, as the client's go to the server's port. Different amounts each
+    way, so a swap shows. In a network namespace of its own, where it may,
+    as the host may be an NFS server, listening on 2049."""
+    own = own_network()
+    try:
+        server = socket.create_server(("127.0.0.1", 2049))
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        return {"skip": "port 2049 is taken, by an NFS server?"}
+    client = socket.create_connection(("127.0.0.1", 2049))
+    conn, _ = server.accept()
+    server.close()
+    asked, answered = 3 << 20, 1 << 20
+
+    def answer():
+        got = 0
+        while got < asked:
+            got += len(conn.recv(65536))
+        conn.sendall(b"r" * answered)
+        conn.close()
+
+    server_thread = threading.Thread(target=answer)
+    server_thread.start()
+    client.sendall(b"q" * asked)
+    got = 0
+    while chunk := client.recv(65536):
+        got += len(chunk)
+    server_thread.join()
+    client.close()
+    return {
+        "tcp_tx": asked + answered,
+        "tcp_rx": asked + got,
+        "nfs_tcp_tx": asked,
+        "nfs_tcp_rx": got,
+        "own_network": own,  # so not over the host's lo
+    }
 
 
 @scenario
@@ -285,7 +347,7 @@ def check_counts(rows, results):
             if row["pid"] == pid:
                 comms.add(row["comm"])
                 for k in COUNTERS:
-                    got[k] += row[k]
+                    got[k] += row.get(k, 0)
         if "skip" in want:
             print(f"skip: {name}: {want['skip']}")
             continue
@@ -357,7 +419,10 @@ def check_interface_files(out_dir, results, err):
         )
         return
     sent = sum(
-        want.get(k, 0) for _, want in results.values() for k in ("tcp_tx", "udp_tx")
+        want.get(k, 0)
+        for _, want in results.values()
+        if not want.get("own_network")
+        for k in ("tcp_tx", "udp_tx")
     )
     lo = sum(row["tx_bytes"] for row in rows if row["interface"] == "lo")
     if lo < sent:
@@ -385,7 +450,26 @@ def check_pid_namespace():
 
 def main():
     check_pid_namespace()
-    netmon = subprocess.Popen(
+    started = []
+
+    def start(*args, **kwargs):
+        started.append(subprocess.Popen(*args, **kwargs))
+        return started[-1]
+
+    try:
+        test(start)
+    finally:
+        # A failed check leaves no netmon behind, with its probes attached.
+        for p in started:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+def test(start):
+    """Runs netmon three ways, with start (as subprocess.Popen), and the
+    scenarios, and checks what it counted."""
+    netmon = start(
         ["netmon", "-j", "-n", "0", "-i", "1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -394,13 +478,13 @@ def main():
     # A second instance keeps one row per report via priority sampling. It
     # stops by itself: a stop's last report can share a second with the one
     # before. A third writes hourly files, as the service does.
-    sampled = subprocess.Popen(
+    sampled = start(
         ["netmon", "-j", "-k", "1", "-i", "1", "-c", "4"],
         stdout=subprocess.PIPE,
         text=True,
     )
     out_dir = tempfile.mkdtemp()
-    to_files = subprocess.Popen(
+    to_files = start(
         ["netmon", "-i", "2", "-w", "5", "-o", out_dir],
         stderr=subprocess.PIPE,
         text=True,

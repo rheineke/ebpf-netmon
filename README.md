@@ -52,12 +52,13 @@ the clock is synchronized.
   `nfs_initiate_write` and `nfs_writeback_done` for writes (see NFS
   traffic below).
 
-It reads only the tracepoints' records and the functions' return values,
-never kernel structs. So it needs no CO-RE and no kernel BTF, which Raspberry
-Pi kernels don't ship. At startup it checks the tracepoints' record layout
-against tracefs. Without the tracepoints, or with another layout, it exits
-saying why rather than run without TCP and UDP. In a container it mounts
-tracefs itself, which needs `--privileged`.
+It reads the tracepoints' records and the functions' return values, and of
+kernel structs only a socket's remote port (see NFS traffic), at the offset
+the kernel's BTF gives, or without BTF a fixed one. So it needs no CO-RE and
+no kernel BTF, which Raspberry Pi kernels don't ship. At startup it checks
+the tracepoints' record layout against tracefs. Without the tracepoints, or
+with another layout, it exits saying why rather than run without TCP and
+UDP. In a container it mounts tracefs itself, which needs `--privileged`.
 
 Traffic over loopback (`127.0.0.1`, say Grafana querying ClickHouse on the
 same Pi) counts as both sent and received, as each end is a process here.
@@ -262,6 +263,42 @@ if netmon saw its swap file written.
 (the Raspberry Pi's kernel, and CI's 7.0); without them netmon doesn't count
 `NFS_SENT`, and leaves `nfs_sent` out of its files, so it is null.
 
+So NFS's file bytes would count twice: as the TCP of the kernel threads (and
+callers) that moved them, and as the `nfs_fetched` and `nfs_sent` of the
+processes that asked for them. Files also carry `nfs_tcp_tx` and
+`nfs_tcp_rx`, each row's TCP traffic to an NFS server's port: part of
+`tcp_tx` and `tcp_rx`, counted again apart. Most of it isn't file bytes but
+metadata calls (lookups, getattr, leases), RPC headers and retransmits, so
+only the file bytes move: each report, netmon splits its `nfs_fetched` over
+the rows' `nfs_tcp_rx` in proportion, at most all of each, and writes each
+row's share as `nfs_moved_rx`; `nfs_sent` likewise, as `nfs_moved_tx`. A READ
+or WRITE's file bytes can come a report or more after its wire bytes: a
+report's file bytes past its NFS traffic, up to what earlier reports left
+unmoved, come out of the rows that asked for them, as their `nfs_moved_rx`
+and `nfs_moved_tx`. The dashboard's network panels take a row's moved bytes
+out and add its `nfs_fetched` and `nfs_sent` instead, so each byte counts
+once: file bytes for the process that asked, the rest of NFS's traffic where
+it was moved. Totals count each byte once, except NFS that isn't told apart
+(below) and file bytes that never cross the wire (holes, with NFSv4.2's
+READ_PLUS) past what NFS's traffic left unmoved. Which row NFS's other
+traffic stays with is an estimate, so a program that talks to an NFS server's
+port itself (not the kernel's client) may lose some of its bytes to the NFS
+readers of the same report.
+
+The port is 2049, and up to 8 others that NFS mounts name (`port=`), which
+netmon reads from `/proc/1/mountinfo` (the host's, under systemd) at start
+and each minute, and logs when they change; more are logged as not told
+apart. A port counts for any server, not only the mount's, so a mount on a
+common port (443, say) takes in other traffic to it too. To find a socket's,
+netmon reads its `skc_dport` at the offset the kernel's BTF gives, or without
+BTF (a Raspberry Pi), byte 12 of `struct sock_common`, where it has been
+since 2010. NFS that isn't told apart counts twice (as TCP or UDP, and as
+file bytes): over UDP or RDMA (kernels since 5.6 build the client without UDP
+by default, as the Pi's does), on ports past the 8, and on a new mount's port
+until the next minute. Rows from a netmon before these counters have them
+null, and the panels count those rows' NFS traffic where it was moved, as
+before.
+
 To check it on a machine with an NFS mount (the directory is optional and
 must be writable):
 
@@ -284,7 +321,7 @@ that wide holds whole reports. The dashboard's rate panels assume the
 service's `-i 10`:
 
 ```json
-{"ts":1792666260,"host":"raspberrypi","interval_s":10,"pid":4309,"uid":0,"comm":"nfsd","tcp_tx":84,"tcp_rx":120,"udp_tx":0,"udp_rx":0,"nfs_read":0,"nfs_write":0,"nfs_fetched":0,"nfs_sent":0,"scale":1}
+{"ts":1792666260,"host":"raspberrypi","interval_s":10,"pid":4309,"uid":0,"comm":"nfsd","tcp_tx":84,"tcp_rx":120,"udp_tx":0,"udp_rx":0,"nfs_read":0,"nfs_write":0,"nfs_fetched":0,"nfs_sent":0,"nfs_tcp_tx":0,"nfs_tcp_rx":0,"nfs_moved_tx":0,"nfs_moved_rx":0,"scale":1}
 ```
 
 Each report also appends what every network interface moved in its
@@ -309,12 +346,14 @@ the Pi has its host name (see Several Pis):
 scripts/install_service.sh
 ```
 
-It installs `netmon` and a systemd service that reports every 10 seconds
-to `/var/lib/netmon/raw`. The raw files are kept as written; converting
-them to Parquet is a separate step. Nothing deletes old files yet. An idle
-Pi writes about 650 rows (120 KB) an hour, or 3 MB a day; busier Pis write
-more. The interface files add 360 rows (50 KB) an hour for each interface
-in use, such as `eth0` and `lo`.
+It installs `netmon` and a systemd service that reports every 10 seconds to
+`/var/lib/netmon/raw`. The service tells systemd it has started
+(`Type=notify`) only once its probes count, so `systemctl start` returns
+then, and the traffic that follows is in its reports. The raw files are kept
+as written; converting them to Parquet is a separate step. Nothing deletes
+old files yet. An idle Pi writes about 650 rows (120 KB) an hour, or 3 MB a
+day; busier Pis write more. The interface files add 360 rows (50 KB) an hour
+for each interface in use, such as `eth0` and `lo`.
 
 The service runs as root, but with only `CAP_BPF` and `CAP_PERFMON`, no
 network, and a read-only view of the system apart from its own folder
@@ -514,7 +553,7 @@ scripts/install_grafana.sh
 ```
 
 Install the converter first: ClickHouse's views need its tables, and an
-upgrade that adds a table or a column (`nfs_fetched`, `nfs_sent`) needs its
+upgrade that adds a table or a column (`nfs_moved_tx`, say) needs its
 next run (`install_converter.sh` runs it at once), then
 `install_clickhouse.sh` again. Rows from a netmon without a counter are
 null there. Upgrade the converter before netmon on any Pi that
@@ -559,7 +598,14 @@ don't give untrusted users a shell here.
 
 Grafana serves the `netmon traffic` dashboard on port 3000, from
 `netmon.traffic_live`, `netmon.interfaces_live` and `netmon.router_live`,
-refreshing every 30 seconds. The first login is admin/admin.
+refreshing every 30 seconds. The first login is admin/admin. Its network
+panels (by process, sent, received, by user id, and the top processes'
+sent and received) count each byte once: the NFS client's file bytes count
+for the processes that asked for them, as `nfs_fetched` and `nfs_sent`, and
+not again as the TCP of the kernel threads that moved them (see NFS
+traffic). The top processes are ranked by those bytes and by NFS reads from
+the page cache, which moved nothing. The heatmaps count every TCP byte where
+it was moved, as the interfaces and the router's ports do.
 
 ### How much netmon accounts for
 
@@ -657,7 +703,7 @@ minute ("Host stopped reporting" every 2), in
 | Rule | Fires when |
 |---|---|
 | Host stopped reporting | a host seen in the last day has had no rows for 2 minutes at 5 checks in a row (about 10 minutes) |
-| Program moving over 10 MB/s | one program (all its processes on a host) averages over 10 MB/s sent or received for 5 minutes |
+| Program moving over 10 MB/s | one program (all its processes on a host) averages over 10 MB/s sent or received for 5 minutes, each byte once as in the network panels |
 | Iceberg converter behind | the newest row in Iceberg is over 2 hours old |
 
 To get them by email, run this on the Grafana machine, in a terminal:
