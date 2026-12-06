@@ -7,9 +7,11 @@ Each scenario runs in a process of its own and returns the bytes it moved,
 and netmon's TCP and UDP counts for that pid must match them exactly. The
 scenarios are the ways a probe can miscount: reads that sleep part way
 (MSG_WAITALL), peeks, an IPv6 socket sending to an IPv4 address, splice(),
-MPTCP, and many threads blocked in the kernel while others move data. A
-connection to port 2049, an NFS server's, must count its client's bytes,
-and no others, as NFS's TCP too.
+MPTCP, many threads blocked in the kernel while others move data, and
+threads of one process moving data on every CPU at once. A connection to
+port 2049, an NFS server's, must count its client's bytes, and no others,
+as NFS's TCP too. A row has its process's owner as of its last send or
+receive: after a drop to nobody on another CPU, and with no name.
 netmon mounts tracefs itself in a container, so this test doesn't.
 """
 
@@ -297,6 +299,67 @@ def mptcp():
     return {"tcp_tx": 1 << 20, "tcp_rx": got}
 
 
+@scenario
+def contended():
+    """Two threads for each CPU, up to 16, each sending and receiving
+    datagrams at once: counts that other CPUs add to as well must lose none.
+    The threads take turns (Python's lock), so more would only take longer."""
+    threads, rounds = min(2 * len(os.sched_getaffinity(0)), 16), 20_000
+
+    def pair():
+        rx, tx, to = udp_pair()
+        for _ in range(rounds):
+            tx.sendto(b"c" * 64, to)
+            rx.recv(64)
+
+    workers = [threading.Thread(target=pair) for _ in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    moved = threads * rounds * 64
+    return {"udp_tx": moved, "udp_rx": moved}
+
+
+@scenario
+def new_owner():
+    """As root, a little on one CPU and much on another; then a drop to
+    nobody and a little on the first again: the reports from then on are
+    nobody's, though root's names on the busier CPU are newer than the
+    first CPU's were."""
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 2:
+        return {"skip": "one CPU"}
+    rx, tx, to = udp_pair()
+
+    def move(cpu, times):
+        os.sched_setaffinity(0, {cpu})
+        for _ in range(times):
+            tx.sendto(b"o" * 1000, to)
+            rx.recv(2000)
+
+    move(cpus[1], 1)
+    move(cpus[0], 1000)
+    os.setgid(65534)
+    os.setuid(65534)
+    for _ in range(5):  # past a report
+        move(cpus[1], 1)
+        time.sleep(0.5)
+    return {"udp_tx": 1_006_000, "udp_rx": 1_006_000, "last_uid": 65534}
+
+
+@scenario
+def empty_name():
+    """A process may name itself nothing; its rows are still its owner's."""
+    ctypes.CDLL(None).prctl(15, b"", 0, 0, 0)  # PR_SET_NAME
+    os.setgid(65534)
+    os.setuid(65534)
+    rx, tx, to = udp_pair()
+    tx.sendto(b"y" * 1000, to)
+    rx.recv(2000)
+    return {"udp_tx": 1000, "udp_rx": 1000, "uid": 65534}
+
+
 def park():
     keep = []
     for _ in range(PARKED):
@@ -343,9 +406,11 @@ def check_counts(rows, results):
     for name, (pid, want) in results.items():
         got = dict.fromkeys(COUNTERS, 0)
         comms = set()
+        uids = {}  # by report
         for row in rows:
             if row["pid"] == pid:
                 comms.add(row["comm"])
+                uids[row["ts"]] = row["uid"]
                 for k in COUNTERS:
                     got[k] += row.get(k, 0)
         if "skip" in want:
@@ -355,7 +420,13 @@ def check_counts(rows, results):
         ok = got == expect
         if "comm" in want:
             ok = ok and comms == {want["comm"]}
-        print(f"{'ok  ' if ok else 'FAIL'}: {name}: netmon {got}, comm {comms}")
+        if "uid" in want:
+            ok = ok and set(uids.values()) == {want["uid"]}
+        if "last_uid" in want:
+            ok = ok and bool(uids) and uids[max(uids)] == want["last_uid"]
+        uid_checked = {"uid", "last_uid"} & want.keys()
+        by = f", uid by report {list(uids.values())}" if uid_checked else ""
+        print(f"{'ok  ' if ok else 'FAIL'}: {name}: netmon {got}, comm {comms}{by}")
         if not ok:
             print(f"      moved {expect}")
             failed.append(name)

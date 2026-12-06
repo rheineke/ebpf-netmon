@@ -240,6 +240,48 @@ void test_json_row()
 	      "a row's total leaves out NFS's TCP");
 }
 
+void test_merge_cpus()
+{
+	std::vector<netmon_traffic> cpus(4);
+	check(merge_cpus(cpus).bytes[NETMON_TCP_TX] == 0 &&
+		      !merge_cpus(cpus).comm[0],
+	      "no CPU counted: nothing, unnamed");
+	auto name = [](netmon_traffic &cpu, unsigned long long when,
+		       unsigned int uid, const char *comm) {
+		cpu.named = when;
+		cpu.uid = uid;
+		std::strncpy(cpu.comm, comm, sizeof(cpu.comm) - 1);
+	};
+	// A root daemon moved most of it on CPU 0; the pid's new owner, uid
+	// 1000, sent a little on CPU 2 since.
+	cpus[0].bytes[NETMON_TCP_TX] = 1'000'000;
+	name(cpus[0], 5'000, 0, "daemon");
+	cpus[1].bytes[NETMON_NFS_FETCHED] = 7;
+	name(cpus[1], 1, 0, "daemon");  // a kernel thread charged it
+	cpus[2].bytes[NETMON_TCP_TX] = 100;
+	name(cpus[2], 9'000, 1000, "curl");
+	cpus[3].bytes[NETMON_TCP_RX] = 900;  // counted, but not named (yet)
+	netmon_traffic sum = merge_cpus(cpus);
+	check(sum.bytes[NETMON_TCP_TX] == 1'000'100 &&
+		      sum.bytes[NETMON_TCP_RX] == 900 &&
+		      sum.bytes[NETMON_NFS_FETCHED] == 7,
+	      "each CPU's counts added up");
+	check(sum.uid == 1000 && std::string(sum.comm) == "curl",
+	      "named as the CPU named last, not the busiest");
+	name(cpus[3], 7'000, 0, "daemon");
+	sum = merge_cpus(cpus);
+	check(sum.uid == 1000 && std::string(sum.comm) == "curl",
+	      "wherever it is among the CPUs");
+	std::vector<netmon_traffic> nameless(2);
+	nameless[0].bytes[NETMON_UDP_TX] = 50;
+	name(nameless[0], 1, 1000, "reader");
+	nameless[1].bytes[NETMON_UDP_TX] = 10;
+	name(nameless[1], 3'000, 65534, "");
+	sum = merge_cpus(nameless);
+	check(sum.uid == 65534 && !sum.comm[0],
+	      "an empty name is a name, and beats a kernel thread's");
+}
+
 // A report: kworkers received NFS replies, a reader fetched part of them as
 // file bytes, and a caller sent its own requests.
 void test_move_nfs()
@@ -377,6 +419,7 @@ void test_report_rows()
 int main()
 {
 	test_json_row();
+	test_merge_cpus();
 	test_move_nfs();
 	test_late_nfs();
 	test_report_rows();
