@@ -1,7 +1,7 @@
 """Append netmon's raw hourly JSON-lines files to an Iceberg table.
 
-  python3 tools/to_iceberg.py --raw DIR --warehouse DIR [--catalog URI]
-  python3 tools/to_iceberg.py --maintain --warehouse DIR [--catalog URI]
+  uv run tools/to_iceberg.py --raw DIR --warehouse DIR [--catalog URI]
+  uv run tools/to_iceberg.py --maintain --warehouse DIR [--catalog URI]
 
 Reads each RAW/.../YYYY-MM-DD/HH.jsonl from the last --days days whose UTC
 hour has ended, and loads it into netmon.traffic in WAREHOUSE, as Parquet
@@ -438,7 +438,7 @@ def read_rows(path, kind=TRAFFIC):
                 check_types(row, kind.arrow)
                 row["ts"] = dt.datetime.fromtimestamp(row["ts"], dt.UTC)
                 rows.append(row)
-            except (ValueError, KeyError, TypeError, OverflowError, OSError):
+            except ValueError, KeyError, TypeError, OverflowError, OSError:
                 bad += 1
     if bad:
         print(f"{path}: skipped {bad} malformed line(s)", file=sys.stderr)

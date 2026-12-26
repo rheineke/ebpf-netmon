@@ -105,15 +105,14 @@ jobs:
         run: |
           test=/var/lib/netmon-rest
           fail() { echo "FAIL: $*" >&2; exit 1; }
-          # The runner's Python is too old, and the units hide /home.
-          sudo env UV_PYTHON_INSTALL_DIR=/opt/python "$(command -v uv)" python install 3.13
-          pythons=(/opt/python/cpython-3.13*/bin/python3.13)
-          python=${pythons[0]}
           scripts/install_postgres.sh  # netmon, instead of root
           sudo mkdir -p /var/lib/netmon
           echo '{}' | sudo tee /var/lib/netmon/iceberg-run.json >/dev/null  # an old marker
-          NETMON_PYTHON=$python scripts/install_converter.sh $test/warehouse $test/raw \
-            "$NETMON_TEST_CATALOG"
+          scripts/install_converter.sh $test/warehouse $test/raw "$NETMON_TEST_CATALOG"
+          case $(/opt/netmon/venv/bin/python --version) in
+            "Python $(cat .python-version)".*) ;;
+            *) fail "the converter's Python isn't the one in .python-version" ;;
+          esac
           sudo test ! -e /var/lib/netmon/iceberg-run.json || fail "old marker left"
           [ "$(systemctl show -p User --value netmon-iceberg.service)" = netmon ] \
             || fail "the converter doesn't run as netmon"
@@ -141,7 +140,7 @@ jobs:
           sudo mkdir -p "$(dirname "$gone")"
           sudo ln -s /nonexistent "$gone"
           status=0
-          out=$(NETMON_PYTHON=$python scripts/install_converter.sh $test/warehouse $test/raw \
+          out=$(scripts/install_converter.sh $test/warehouse $test/raw \
             "$NETMON_TEST_CATALOG" 2>&1) || status=$?
           sudo rm -r $test/raw/gone
           [ $status = 1 ] || fail "the installer exited $status past a skipped file"
