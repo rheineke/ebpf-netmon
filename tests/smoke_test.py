@@ -11,7 +11,8 @@ MPTCP, many threads blocked in the kernel while others move data, and
 threads of one process moving data on every CPU at once. A connection to
 port 2049, an NFS server's, must count its client's bytes, and no others,
 as NFS's TCP too. A row has its process's owner as of its last send or
-receive: after a drop to nobody on another CPU, and with no name.
+receive: after a drop to nobody on another CPU, and with no name. Once
+reported, an exited process's entry leaves netmon's map; a live one's stays.
 netmon mounts tracefs itself in a container, so this test doesn't.
 """
 
@@ -512,6 +513,51 @@ def check_missed_logged(err):
         print("ok  : logged the splice() calls it missed")
 
 
+def map_pids(netmon_pid):
+    """The pids in that netmon's map of processes, read through a copy of its
+    file descriptor."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    lru_percpu_hash, bpf_map_get_next_key, pidfd_getfd = 10, 4, 438
+    bpf = {"x86_64": 321, "aarch64": 280}[platform.machine()]
+    for info in glob.glob(f"/proc/{netmon_pid}/fdinfo/*"):
+        with open(info) as f:
+            if f"map_type:\t{lru_percpu_hash}\n" in f.read():
+                break
+    else:
+        sys.exit("FAIL: netmon has no map of processes")
+    pidfd = os.pidfd_open(netmon_pid)
+    fd = libc.syscall(pidfd_getfd, pidfd, int(os.path.basename(info)), 0)
+    os.close(pidfd)
+    if fd < 0:
+        sys.exit(f"FAIL: pidfd_getfd: {os.strerror(ctypes.get_errno())}")
+    pids = set()
+    key, next_key = None, ctypes.c_uint32()
+    while True:
+        key_at = ctypes.addressof(key) if key else 0
+        attr = struct.pack("=I4xQQQ", fd, key_at, ctypes.addressof(next_key), 0)
+        if libc.syscall(bpf, bpf_map_get_next_key, attr, len(attr)):
+            break
+        key = ctypes.c_uint32(next_key.value)
+        if key.value in pids:
+            break  # the walk started over, from a key netmon dropped
+        pids.add(key.value)
+    os.close(fd)
+    return pids
+
+
+def check_exited_dropped(netmon_pid, exited):
+    """Two reports after a process's last bytes, its entry is gone. This
+    process's own stays, though it moved nothing since the first report."""
+    deadline = time.monotonic() + 5
+    while left := map_pids(netmon_pid) & exited:
+        if time.monotonic() > deadline:
+            sys.exit(f"FAIL: exited processes still in netmon's map: {left}")
+        time.sleep(0.2)
+    if os.getpid() not in map_pids(netmon_pid):
+        sys.exit("FAIL: a live process's entry left netmon's map")
+    print("ok  : dropped exited processes, and no live one, from the map")
+
+
 def check_pid_namespace():
     """netmon reports pids as the host sees them, so must this test."""
     proc_pid_init_ino = 0xEFFFFFFC
@@ -562,8 +608,12 @@ def test(start):
     )
     time.sleep(1.5)  # let the probes attach and the baseline read happen
 
+    rx, tx, to = udp_pair()
+    tx.sendto(b"l" * 1000, to)  # an entry for this process, idle from now on
+    rx.recv(2000)
     results = {name: run_scenario(name) for name in SCENARIOS}
     time.sleep(2.5)  # a report after the last byte
+    check_exited_dropped(netmon.pid, {pid for pid, _ in results.values()})
     for p in (netmon, to_files):
         p.terminate()
     out, err = netmon.communicate(timeout=30)

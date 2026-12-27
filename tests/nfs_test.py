@@ -16,16 +16,19 @@ O_DIRECT while the other's pages wait, and written, or stored to through a
 mapping, while the other's pages wait, both sent by this process's fsync();
 and twice rewritten with O_DIRECT, once cut short by a file size limit, while
 the other's pages stored through a mapping wait in a file already in O_DIRECT
-mode. It deletes them all. Passes when netmon's nfs_read and nfs_write for
-this process match the file bytes it read and wrote (read(), sendfile() and
-write(), not the mapped ones), nfs_fetched the bytes the server sent, the
-file once for each read but the cached one, and nfs_sent the bytes the server
-took for this process's writes only. This process's and the other's nfs_sent
-must also add up to what the kernel counts the server took on the directory's
-mount (serverwritebytes in /proc/self/mountstats), which nothing else may
-write to meanwhile. And NFS's own TCP, traffic to the server's port wherever
-it was moved (mostly in kernel threads), must carry at least the file bytes
-nfs_fetched and nfs_sent count, and little more.
+mode. Last, a child, as nobody, stores to a file through a mapping and exits,
+and this process sends the pages once netmon has dropped the child from its
+map: they must still count as the child's. It deletes them all. Passes when
+netmon's nfs_read and nfs_write for this process match the file bytes it read
+and wrote (read(), sendfile() and write(), not the mapped ones), nfs_fetched
+the bytes the server sent, the file once for each read but the cached one, and
+nfs_sent the bytes the server took for this process's writes only. This
+process's and the other's nfs_sent must also add up to what the kernel counts
+the server took on the directory's mount (serverwritebytes in
+/proc/self/mountstats), which nothing else may write to meanwhile. And NFS's
+own TCP, traffic to the server's port wherever it was moved (mostly in kernel
+threads), must carry at least the file bytes nfs_fetched and nfs_sent count,
+and little more.
 
 On a kernel without the nfs:nfs_file_write tracepoint, netmon can't count
 nfs_sent, and the test says so and checks the rest.
@@ -160,6 +163,36 @@ def mmap_write_file(directory):
     finally:
         os.unlink(path)
     return WRITE_BYTES
+
+
+def mmap_left_dirty(directory):
+    """A child, as nobody, stores through this process's mapping and exits,
+    which sends nothing. This process sends the pages later, once netmon has
+    reported the child and dropped it. Returns its pid and the bytes."""
+    path = scratch(directory, "left_dirty")
+    try:
+        with open(path, "w+b") as f:
+            f.truncate(WRITE_BYTES)
+            with mmap.mmap(f.fileno(), WRITE_BYTES) as m:
+                pid = os.fork()
+                if pid == 0:
+                    status = 1
+                    try:
+                        os.setgid(NOBODY)
+                        os.setuid(NOBODY)
+                        for i in range(0, WRITE_BYTES, mmap.PAGESIZE):
+                            m[i] = 5
+                        status = 0
+                    finally:
+                        os._exit(status)
+                _, status = os.waitpid(pid, 0)
+                if status:
+                    sys.exit(f"FAIL: the child storing as nobody failed ({status})")
+                time.sleep(3.5)  # reported within 1 s, dropped within 2
+                m.flush()
+    finally:
+        os.unlink(path)
+    return pid, WRITE_BYTES
 
 
 def direct_write_file(directory):
@@ -510,6 +543,8 @@ def main():
             direct_mode = direct_in_direct_mode(directory, cut_short)
             want["nfs_write"] += direct_mode
             want["nfs_sent"] += direct_mode
+        left_pid, left_dirty = mmap_left_dirty(directory)
+        OTHERS.append(left_pid)
     print(f"moved: {want}", flush=True)
 
     time.sleep(2)  # one more report after the last byte
@@ -540,6 +575,13 @@ def main():
     if got != nobody_fetched or uids != [NOBODY]:
         sys.exit("FAIL: kernel threads didn't charge and name the child's row")
     if "nfs_sent" in want:
+        left = [r for r in rows if r["pid"] == left_pid]
+        got = sum(r.get("nfs_sent", 0) for r in left)
+        uids = sorted({r["uid"] for r in left})
+        print(f"child gone before its pages: nfs_sent {got} of {left_dirty}", end="")
+        print(f", uid {uids}")
+        if got != left_dirty or uids != [NOBODY]:
+            sys.exit("FAIL: pages sent after the child was dropped aren't its own")
         server = written_after - written_before
         print(f"nfs_sent of the test's processes {sent_by_test}", end=", ")
         print(f"serverwritebytes {server}")
