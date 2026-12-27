@@ -4,7 +4,7 @@
 [project]
 name = "ebpf-netmon"
 version = "0"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     # Day partitioning needs pyiceberg-core; sql-postgres is for --catalog.
     "pyiceberg[pyarrow,sql-sqlite,sql-postgres,pyiceberg-core]==0.12.0",

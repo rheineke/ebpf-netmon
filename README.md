@@ -400,7 +400,10 @@ To run it at five past every hour:
 scripts/install_converter.sh WAREHOUSE [RAW]
 ```
 
-RAW defaults to this machine's `/var/lib/netmon/raw`.
+RAW defaults to this machine's `/var/lib/netmon/raw`. The installer puts
+uv in `/usr/local/bin` and the converter's own Python 3.14 in
+`/opt/netmon/python`, as Debian trixie has 3.13; re-run it for newer patch
+releases.
 
 ### Several Pis
 

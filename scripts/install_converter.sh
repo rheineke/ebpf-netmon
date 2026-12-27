@@ -10,12 +10,11 @@
 # them to. CATALOG is a SQLAlchemy URI for the catalog (see
 # scripts/install_postgres.sh), and '' is a SQLite file in WAREHOUSE. Left
 # out, RAW and CATALOG stay as installed. Run one converter per warehouse.
-# Re-run to upgrade or move it. NETMON_PYTHON is the Python 3.13 or later
-# to use, by default /usr/bin/python3.
+# Re-run to upgrade or move it.
 set -eu
 
 if [ $# -lt 1 ] || [ $# -gt 3 ]; then
-  sed -n '2,14s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,13s/^# \{0,1\}//p' "$0" >&2
   exit 2
 fi
 installed() { sed -n "s/^$1=//p" /etc/default/netmon-iceberg 2>/dev/null || true; }
@@ -95,12 +94,19 @@ if ! /usr/local/bin/uv --version 2>/dev/null | grep -q "^uv $uv_version"; then
   sudo install -m 755 "$tmp/${tarball%.tar.gz}/uv" /usr/local/bin/uv
 fi
 
+python=$(cat .python-version)
+echo "== Installing Python $python in /opt/netmon/python"
+# Debian trixie's is 3.13. apt doesn't patch this one: a re-run installs the
+# newest patch release that uv_version knows. Compiled now, here and below, as
+# netmon can't write the bytecode later.
+sudo UV_PYTHON_INSTALL_DIR=/opt/netmon/python /usr/local/bin/uv python install \
+  --upgrade --no-bin --compile-bytecode "$python"
+
 echo "== Installing Python packages from uv.lock in /opt/netmon/venv"
-# The system Python, so apt keeps it patched. Compiled now, as netmon can't
-# write the bytecode later.
-sudo UV_PROJECT_ENVIRONMENT=/opt/netmon/venv UV_PYTHON_DOWNLOADS=never \
+sudo UV_PYTHON_INSTALL_DIR=/opt/netmon/python \
+  UV_PROJECT_ENVIRONMENT=/opt/netmon/venv \
   /usr/local/bin/uv sync --locked --no-dev --no-install-project \
-  --compile-bytecode --python "${NETMON_PYTHON:-/usr/bin/python3}"
+  --compile-bytecode --managed-python --python "$python"
 sudo install -m 644 tools/to_iceberg.py /opt/netmon/to_iceberg.py
 
 echo "== Installing the hourly and daily (maintenance) timers"

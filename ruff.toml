@@ -1,5 +1,9 @@
-# Python 3.13 is what Debian trixie (the Pis) ships.
-target-version = "py313"
+target-version = "py314"  # as in .python-version
+
+# These run on the system's Python: 3.13 on Debian trixie (the Pis).
+[per-file-target-version]
+"tests/{lan,nfs,nfs_inflight,service,smoke}_test.py" = "py313"
+"tools/router_poll.py" = "py313"
 
 [lint]
 # pycodestyle, pyflakes, isort, pyupgrade, bugbear.
