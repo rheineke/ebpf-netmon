@@ -30,7 +30,9 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define MSG_ERRQUEUE 0x2000
 
 /*
- * Keyed by tgid. LRU so exited processes age out without user-space cleanup.
+ * Keyed by tgid. User space drops an exited process's entry once reported
+ * (report.h's collect()). LRU for when it can't, in a pid namespace of its
+ * own, or not fast enough: the oldest then make room.
  * A value for each CPU, as HRT's, so threads of one process on several CPUs
  * never contend for its counters; user space adds them up. That costs
  * max_entries values for every CPU: about 9 MB on a Pi 4's four.
@@ -51,10 +53,10 @@ struct {
  * don't replace any process's own.
  *
  * Only this CPU adds to its part, but the adds stay atomic (uncontended,
- * so cheap): when the map is full, the LRU reuses an evicted entry for
- * another process at once, zeroing every CPU's part, maybe while a program
- * on another CPU adds to it. An atomic add then misplaces that add alone,
- * not the part's whole count.
+ * so cheap): an entry evicted, when the map is full, or dropped by user
+ * space can be reused for another process at once, zeroing every CPU's part,
+ * maybe while a program on another CPU adds to it. An atomic add then
+ * misplaces that add alone, not the part's whole count.
  */
 static __always_inline struct netmon_traffic *
 row_of(__u32 tgid, __u32 uid, const char comm[NETMON_COMM_LEN], int refresh)

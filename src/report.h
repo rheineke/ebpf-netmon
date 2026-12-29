@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -63,35 +64,35 @@ template <class Cpus> netmon_traffic merge_cpus(const Cpus &cpus)
 // bpf_map_get_next_key() and bpf_map_lookup_elem(), and returns the bytes
 // each process moved since prev, largest first. name(pid, bpf_comm) names
 // each row. Replaces prev with the totals read.
-template <class NextKey, class Lookup, class Name>
-std::vector<Row> collect(NextKey next_key, Lookup lookup, Name name,
-			 Totals &prev)
+//
+// Then drops the entries of exited processes, which the LRU would keep, and
+// every walk read again, until the map is full: those with nothing new since
+// prev, so all reported, whose process gone(pid) says has exited. take(key,
+// value) removes one and gives its last counts, as more may have come since
+// the walk: the server's replies to NFS writes the process left behind, or a
+// new process with its pid. It returns false if it removed nothing.
+template <class NextKey, class Lookup, class Name, class Gone, class Take>
+std::vector<Row> collect(NextKey next_key, Lookup lookup, Name name, Gone gone,
+			 Take take, Totals &prev)
 {
 	Totals cur;
 	std::vector<Row> rows;
+	std::vector<unsigned int> exited;
 	unsigned int key = 0, next = 0;
 	const unsigned int *keyp = nullptr;
 	netmon_traffic value{};
 
-	while (next_key(keyp, &next)) {
-		key = next;
-		keyp = &key;
-		if (!lookup(key, value))
-			continue;  // evicted between the two calls
-		// A hash map's walk starts over when the LRU evicts the key it
-		// stands on, so a key can come round again: count it once.
-		if (!cur.emplace(key, value).second)
-			continue;
-
-		Row row{key, value.uid, {}, {}};
-		auto it = prev.find(key);
+	// Adds pid's row, if it moved anything from before to now. Takes out
+	// of now what the next report is to count.
+	auto add_row = [&rows, &name](unsigned int pid,
+				      const netmon_traffic *before,
+				      netmon_traffic &now) {
+		Row row{pid, now.uid, {}, {}};
 		for (int i = 0; i < NETMON_NR_COUNTERS; ++i) {
-			unsigned long long before =
-				it == prev.end() ? 0 : it->second.bytes[i];
+			unsigned long long old = before ? before->bytes[i] : 0;
 			// Smaller than before: the LRU evicted and re-created it.
-			row.delta[i] = value.bytes[i] >= before
-					       ? value.bytes[i] - before
-					       : value.bytes[i];
+			row.delta[i] = now.bytes[i] >= old ? now.bytes[i] - old
+							   : now.bytes[i];
 		}
 		// NFS's TCP is part of TCP, but the BPF program adds to the two
 		// apart, and a read can fall between: more NFS than TCP. Report
@@ -104,13 +105,44 @@ std::vector<Row> collect(NextKey next_key, Lookup lookup, Name name,
 		      std::pair{NETMON_NFS_TCP_RX, NETMON_TCP_RX}}) {
 			if (row.delta[nfs] <= row.delta[tcp])
 				continue;
-			cur[key].bytes[nfs] -= row.delta[nfs] - row.delta[tcp];
+			now.bytes[nfs] -= row.delta[nfs] - row.delta[tcp];
 			row.delta[nfs] = row.delta[tcp];
 		}
 		if (row.total() == 0)
-			continue;
-		row.comm = name(key, value.comm);
+			return;
+		row.comm = name(pid, now.comm);
 		rows.push_back(std::move(row));
+	};
+
+	while (next_key(keyp, &next)) {
+		key = next;
+		keyp = &key;
+		if (!lookup(key, value))
+			continue;  // evicted between the two calls
+		// A hash map's walk starts over when the LRU evicts the key it
+		// stands on, so a key can come round again: count it once.
+		auto [now, first] = cur.emplace(key, value);
+		if (!first)
+			continue;
+		auto it = prev.find(key);
+		const netmon_traffic *before =
+			it == prev.end() ? nullptr : &it->second;
+		if (before &&
+		    std::equal(std::begin(value.bytes), std::end(value.bytes),
+			       std::begin(before->bytes))) {
+			if (gone(key))
+				exited.push_back(key);
+			continue;
+		}
+		add_row(key, before, now->second);
+	}
+	// After the walk, which would start over from a key it removed.
+	for (unsigned int pid : exited) {
+		if (!take(pid, value))
+			continue;
+		auto it = cur.find(pid);
+		add_row(pid, &it->second, value);
+		cur.erase(it);  // a new entry counts from zero
 	}
 	prev = std::move(cur);
 

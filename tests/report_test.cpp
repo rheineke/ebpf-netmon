@@ -4,6 +4,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,9 @@ netmon_traffic traffic(unsigned long long tcp_tx, const char *comm)
 struct FakeMap {
 	std::map<unsigned int, netmon_traffic> entries;
 	unsigned int evict_after = 0;  // evict this key just after it is read
+	std::set<unsigned int> exited;  // pids of no process
+	unsigned long long late = 0;  // bytes in after the walk, before a take
+	bool can_take = true;
 	int restarts = 0;
 
 	bool next_key(const unsigned int *key, unsigned int *next)
@@ -62,6 +66,17 @@ struct FakeMap {
 		return true;
 	}
 
+	bool take(unsigned int key, netmon_traffic &value)
+	{
+		auto it = entries.find(key);
+		if (!can_take || it == entries.end())
+			return false;
+		value = it->second;
+		value.bytes[NETMON_TCP_TX] += late;
+		entries.erase(it);
+		return true;
+	}
+
 	std::vector<Row> collect(Totals &prev)
 	{
 		return ::collect([this](const unsigned int *k,
@@ -72,6 +87,12 @@ struct FakeMap {
 				 },
 				 [](unsigned int, const char *comm) {
 					 return std::string(comm);
+				 },
+				 [this](unsigned int pid) {
+					 return exited.count(pid) != 0;
+				 },
+				 [this](unsigned int k, netmon_traffic &v) {
+					 return take(k, v);
 				 },
 				 prev);
 	}
@@ -157,6 +178,56 @@ void test_walk_restart()
 	check(map.restarts == 1, "the fake walk did start over");
 	check(rows.size() == 5 && total == 15000,
 	      "a walk that starts over counts each process once");
+}
+
+void test_exited()
+{
+	FakeMap map;
+	map.entries = {{10, traffic(100, "live")},
+		       {20, traffic(100, "a")},
+		       {30, traffic(100, "b")}};
+	Totals prev;
+	map.collect(prev);
+	map.entries[20] = traffic(150, "a");
+	map.exited = {20, 30};
+	auto rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].pid == 20 &&
+		      rows[0].delta[NETMON_TCP_TX] == 50 &&
+		      map.entries.count(20) == 1,
+	      "an exited process's last bytes are reported, its entry kept");
+	check(map.entries.count(30) == 0, "one with nothing new is dropped");
+	rows = map.collect(prev);
+	check(rows.empty() && map.entries.size() == 1 &&
+		      map.entries.count(10) == 1,
+	      "the next report drops it, and no live process's");
+	// More than before, so the count alone doesn't show it started over.
+	map.entries[20] = traffic(500, "a");
+	rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].delta[NETMON_TCP_TX] == 500,
+	      "a dropped process's new entry counts from zero");
+
+	map.late = 7;
+	rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].pid == 20 && rows[0].comm == "a" &&
+		      rows[0].delta[NETMON_TCP_TX] == 7 &&
+		      map.entries.count(20) == 0 && prev.count(20) == 0,
+	      "bytes that came in after the walk are reported as it is dropped");
+}
+
+void test_cant_drop()
+{
+	FakeMap map;
+	map.entries = {{20, traffic(100, "a")}};
+	map.exited = {20};
+	map.can_take = false;
+	Totals prev;
+	map.collect(prev);
+	check(map.collect(prev).empty() && map.collect(prev).empty(),
+	      "an entry that can't be dropped isn't counted again");
+	map.entries[20] = traffic(130, "a");
+	auto rows = map.collect(prev);
+	check(rows.size() == 1 && rows[0].delta[NETMON_TCP_TX] == 30,
+	      "and counts on from where it was");
 }
 
 void test_interval_seconds()
@@ -426,6 +497,8 @@ int main()
 	test_deltas();
 	test_torn_nfs();
 	test_walk_restart();
+	test_exited();
+	test_cant_drop();
 	test_interval_seconds();
 	test_next_boundary();
 	test_clock_hold();

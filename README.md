@@ -93,6 +93,8 @@ stay off until it runs again, so the service runs at nice -10: with every
 CPU busy, a read of a full map on a Pi 4 skips about 300 calls, against
 2,900 at nice 0. On a Pi 4 that's about a hundred calls a day, out of
 millions, but a program hammering BPF maps can make it thousands a second.
+To keep its own reads short, netmon drops an exited process from the map
+once its last bytes are reported.
 Probes that can't attach, such as NFS before the `nfs` module loads at the
 first mount, are retried every minute. An NFS tracepoint whose layout
 differs from the one netmon was built for isn't attached, nor its partner,

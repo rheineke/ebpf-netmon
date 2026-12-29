@@ -141,9 +141,11 @@ std::string human(unsigned long long bytes)
 }
 
 // The bytes each process moved since the previous call, read from the map,
-// which has each CPU's counts. cpus is a buffer of a value for each.
+// which has each CPU's counts. cpus is a buffer of a value for each. With
+// host_pids, the map's pids are the ones this process sees, so it can tell
+// which have exited, and drops their entries once reported.
 std::vector<Row> collect_map(int map_fd, std::vector<netmon_traffic> &cpus,
-			     Totals &prev, bool use_proc)
+			     Totals &prev, bool host_pids)
 {
 	return collect(
 		[map_fd](const unsigned int *key, unsigned int *next) {
@@ -155,8 +157,21 @@ std::vector<Row> collect_map(int map_fd, std::vector<netmon_traffic> &cpus,
 			value = merge_cpus(cpus);
 			return true;
 		},
-		[use_proc](unsigned int pid, const char *bpf_comm) {
-			return process_name(pid, bpf_comm, use_proc);
+		[host_pids](unsigned int pid, const char *bpf_comm) {
+			return process_name(pid, bpf_comm, host_pids);
+		},
+		[host_pids](unsigned int pid) {
+			// A live process gives 0, or EPERM without CAP_KILL.
+			return host_pids &&
+			       kill(static_cast<pid_t>(pid), 0) != 0 &&
+			       errno == ESRCH;
+		},
+		[map_fd, &cpus](unsigned int key, netmon_traffic &value) {
+			if (bpf_map_lookup_and_delete_elem(map_fd, &key,
+							   cpus.data()) != 0)
+				return false;
+			value = merge_cpus(cpus);
+			return true;
 		},
 		prev);
 }
@@ -682,7 +697,7 @@ int run(netmon_bpf *skel, const Options &opts)
 	// struct's alignment already does.
 	static_assert(sizeof(netmon_traffic) % 8 == 0);
 	std::vector<netmon_traffic> cpus(ncpus);
-	const bool use_proc = in_initial_pid_namespace();
+	const bool host_pids = in_initial_pid_namespace();
 	Totals prev;
 	// Report only traffic from now on. A table starts at a boundary, so its
 	// first report covers a whole interval; files count from the start.
@@ -691,7 +706,7 @@ int run(netmon_bpf *skel, const Options &opts)
 	std::optional<InterfaceLog> interfaces;
 	if (!opts.out_dir.empty())
 		interfaces.emplace(opts.out_dir);
-	collect_map(map_fd, cpus, prev, use_proc);
+	collect_map(map_fd, cpus, prev, host_pids);
 	// Counting: under systemd (Type=notify), `systemctl start` returns now.
 	if (!notify_ready(std::getenv("NOTIFY_SOCKET")))
 		std::fprintf(stderr,
@@ -728,7 +743,7 @@ int run(netmon_bpf *skel, const Options &opts)
 			continue;  // the map keeps counting
 		}
 		++reports;
-		auto rows = collect_map(map_fd, cpus, prev, use_proc);
+		auto rows = collect_map(map_fd, cpus, prev, host_pids);
 		int interval_s = interval_seconds(Clock::now() - last_report);
 		last_report = Clock::now();
 		rows = report_rows(std::move(rows), nfs_carry, opts.sample,
