@@ -12,10 +12,10 @@
 # through that catalog; otherwise it reads the newest metadata file in
 # WAREHOUSE.
 #
-# ClickHouse releases need ARMv8.2 (Pi 5) and come from its apt repo. On
-# ARMv8.0 (Pi 4) they die with SIGILL, so this installs the nightly ARMv8.0
-# build instead; it has no releases, and re-running upgrades it. Re-run to
-# move the warehouse.
+# ClickHouse's packages need ARMv8.2 (Pi 5) and come from its apt repo. On
+# ARMv8.0 (Pi 4) they die with SIGILL, so this installs the ARMv8.0 build of
+# a release branch (branch=, below) instead; re-running gets the branch's
+# newest build. Re-run to move the warehouse.
 set -eu
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
@@ -57,8 +57,10 @@ if grep -qw asimddp /proc/cpuinfo && grep -qw atomics /proc/cpuinfo; then
   sudo apt-get update -qq
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clickhouse-server clickhouse-client
 else
-  url=https://builds.clickhouse.com/master/aarch64v80compat/clickhouse
-  echo "== Downloading the nightly ARMv8.0 build, $url"
+  # ClickHouse's SECURITY.md lists the branches that still get fixes.
+  branch=26.12
+  url=https://builds.clickhouse.com/$branch/aarch64v80compat/clickhouse
+  echo "== Downloading the ARMv8.0 build of ClickHouse $branch, $url"
   # /var/tmp, not /tmp: a Pi's /tmp is in RAM, and the binary unpacks to
   # about 800 MB.
   tmp=$(mktemp -d -p /var/tmp)

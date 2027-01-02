@@ -186,6 +186,26 @@ jobs:
           # login Grafana sends.
           NETMON_TEST_ALERT_EMAIL=alerts@example.com NETMON_TEST_SMTP_PASSWORD="$password" \
             .venv/bin/python tests/grafana_test.py
+      # What a Pi 4 installs: with the runner's ARMv8.2 hidden, the installer
+      # puts ClickHouse's ARMv8.0 build in place of the release.
+      - name: ClickHouse for ARMv8.0
+        env:
+          NETMON_TEST_CATALOG: postgresql+psycopg2://netmon@/netmon?host=/var/run/postgresql
+        run: |
+          test=/var/lib/netmon-rest
+          before=$(clickhouse-client -q 'SELECT version()')
+          sed 's/ asimddp//' /proc/cpuinfo | sudo tee /run/cpuinfo >/dev/null
+          sudo mount --bind /run/cpuinfo /proc/cpuinfo
+          scripts/install_clickhouse.sh $test/warehouse $test/raw
+          sudo umount --lazy /proc/cpuinfo  # the new server has it open
+          after=$(clickhouse-client -q 'SELECT version()')
+          branch=$(sed -n 's/^ *branch=//p' scripts/install_clickhouse.sh)
+          case $after in
+            "$branch".*) echo "ok  : $before, then $after" ;;
+            *) echo "FAIL: $after isn't from branch $branch"; exit 1 ;;
+          esac
+          .venv/bin/python tests/dashboard_test.py check $test
+          .venv/bin/python tests/grafana_test.py
       - name: Sync
         run: tests/sync_test.sh
       # The router poller against a made-up router, then a real snmpd through

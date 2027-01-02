@@ -124,14 +124,16 @@ def main():
         fail(f"rows say host {hosts}, want {socket.gethostname()}")
     print(f"ok  : {RAW} counts {got}")
 
-    # The report after the traffic is in; lo carried it, headers and all.
+    # The report after the traffic is in; lo carried it, headers and all. The
+    # host's other interfaces have rows only once they move something, so the
+    # first report, maybe a second after the start, can lack them.
     moved = want["tcp_tx"] + want["udp_tx"]
-    deadline = time.monotonic() + 30  # written just after the processes' rows
-    while (sent := interfaces_since(int(start))[0]).get("lo", 0) < moved:
-        if time.monotonic() > deadline:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        sent, hosts = interfaces_since(int(start))
+        if sent.get("lo", 0) >= moved and set(sent) != {"lo"}:
             break
         time.sleep(2)
-    sent, hosts = interfaces_since(int(start))
     if sent.get("lo", 0) < moved:
         fail(
             f"lo sent {sent.get('lo', 0)} bytes in the interface files, want >= {moved}"

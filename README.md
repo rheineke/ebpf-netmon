@@ -736,9 +736,10 @@ SMTP server. Renaming a host makes its old name fire "Host stopped
 reporting" until a day after its last row, when the alert resolves; so
 does a host that stays down that long.
 
-ClickHouse releases need ARMv8.2 (Pi 5) and die with "Illegal instruction"
-on a Pi 4 (ARMv8.0). On a Pi 4 the script installs ClickHouse's nightly
-ARMv8.0 build, which has no releases.
+ClickHouse's packages need ARMv8.2 (Pi 5) and die with "Illegal instruction"
+on a Pi 4 (ARMv8.0). On a Pi 4 the script installs the newest ARMv8.0 build
+of a ClickHouse release branch, 26.12, instead. apt doesn't update it: re-run
+the script for that branch's fixes, and change `branch` in it for a newer one.
 
 `tests/dashboard_test.py` checks every dashboard query's totals through
 ClickHouse, with the latest hour only in raw files and again once it is
