@@ -8,6 +8,7 @@ first login; CI runs it:
 """
 
 import base64
+import datetime as dt
 import json
 import os
 import socketserver
@@ -109,7 +110,10 @@ def check_panels():
 
 def check_alert_rules():
     """Every provisioned rule must evaluate without an error. Firing is fine:
-    the test data stopped minutes ago, so "Host stopped reporting" fires."""
+    the test data stopped minutes ago, so "Host stopped reporting" fires.
+    Only an evaluation since this check began counts: an error may be from
+    ClickHouse's restart, and Grafana calls a rule it has yet to run "ok"."""
+    started = dt.datetime.now(dt.UTC)
     path = ROOT / "grafana/provisioning/alerting/netmon-rules.yaml"
     import yaml
 
@@ -120,7 +124,8 @@ def check_alert_rules():
         out = api("/api/prometheus/grafana/api/v1/rules")
         rules = [r for g in out["data"]["groups"] for r in g["rules"]]
         health = {r["name"]: (r["health"], r.get("lastError", "")) for r in rules}
-        if sorted(health) == want and "unknown" not in {h for h, _ in health.values()}:
+        last = [dt.datetime.fromisoformat(r["lastEvaluation"]) for r in rules]
+        if sorted(health) == want and min(last) >= started:
             break
         if time.monotonic() > deadline:
             sys.exit(f"FAIL: alert rules not all evaluated: {health}")
