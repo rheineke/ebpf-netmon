@@ -195,7 +195,7 @@ jobs:
           sed 's/ asimddp//' /proc/cpuinfo | sudo tee /run/cpuinfo >/dev/null
           sudo mount --bind /run/cpuinfo /proc/cpuinfo
           scripts/install_clickhouse.sh $test/warehouse $test/raw
-          sudo umount /proc/cpuinfo
+          sudo umount --lazy /proc/cpuinfo  # the new server has it open
           after=$(clickhouse-client -q 'SELECT version()')
           branch=$(sed -n 's/^ *branch=//p' scripts/install_clickhouse.sh)
           case $after in
