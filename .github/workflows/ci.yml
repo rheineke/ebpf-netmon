@@ -189,6 +189,8 @@ jobs:
       # What a Pi 4 installs: with the runner's ARMv8.2 hidden, the installer
       # puts ClickHouse's ARMv8.0 build in place of the release.
       - name: ClickHouse for ARMv8.0
+        env:
+          NETMON_TEST_CATALOG: postgresql+psycopg2://netmon@/netmon?host=/var/run/postgresql
         run: |
           test=/var/lib/netmon-rest
           before=$(clickhouse-client -q 'SELECT version()')
